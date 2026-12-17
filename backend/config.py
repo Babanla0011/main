@@ -88,6 +88,8 @@ class AppConfig:
     # None falls back to MAX_VIDEO_BYTES; zero allows no file payload.
     upload_max_bytes: int | None = None
 
+    registration_reconcile_state_dir: str = ""
+    stellar_network_passphrase: str = ""
 
 
 def load_config() -> AppConfig:
@@ -168,6 +170,12 @@ def load_config() -> AppConfig:
         retention_unreferenced_blobs_enabled=_blob_gc_enabled_env(),
         retention_dry_run=_bool_env("HARPOCRATES_RETENTION_DRY_RUN", False),
         upload_max_bytes=_optional_nonnegative_int_env("UPLOAD_MAX_BYTES"),
+        registration_reconcile_state_dir=_str_env("HARPOCRATES_REGISTRATION_RECONCILE_DIR") or "",
+        stellar_network_passphrase=(
+            _str_env("STELLAR_NETWORK_PASSPHRASE")
+            or _str_env("HARPOCRATES_NETWORK_PASSPHRASE")
+            or ""
+        ),
     )
 
 
