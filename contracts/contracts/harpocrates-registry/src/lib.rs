@@ -69,9 +69,9 @@ pub struct ProofStatementCompatibilityDescriptor {
     /// Union bitmask of all critical fields supported by this build.
     pub supported_critical_fields: u32,
     /// Always `true`: unknown or unsupported critical fields fail closed.
-    pub fail_closed_on_unknown_critical_fields: bool,
+    pub fail_closed_unknown_critical: bool,
     /// Bounded, deterministic list of accepted proof-statement schemas.
-    pub schemas: SorobanVec<ProofStatementSchemaDescriptor>,
+    pub schemas: Vec<ProofStatementSchemaDescriptor>,
 }
 
 /// Maximum Merkle depth for the `revocation_witness` circuit (#357).
@@ -448,6 +448,53 @@ pub struct RegistryConfig {
     pub schema_version: u32,
     pub revocation_root: Option<BytesN<32>>,
     pub paused_domains: u32,
+}
+
+/// Readiness report for revoking an institutional role (#1193).
+///
+/// Evaluates the standing, affected evidence authorization boundaries
+/// (delegations), and administrative governance dependencies (outstanding
+/// approvals, council proposals, rotation grace) before executing revocation.
+///
+/// Strictly read-only; preserves the approved revocation policy
+/// (single-admin or multi-party admin council).
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RoleRevocationReadinessReport {
+    /// The account evaluated.
+    pub role: Address,
+    /// True if an issuer record exists for this address.
+    pub is_issuer: bool,
+    /// True if the address currently holds active issuer authority.
+    pub is_active_issuer: bool,
+    /// True if the address is an active member of the admin council.
+    pub is_council_member: bool,
+    /// True if the address is the current registry administrator.
+    pub is_admin: bool,
+    /// Number of delegations granted by this role that will become inactive.
+    pub delegations_affected: u32,
+    /// Number of active/unexpired council proposals approved by this address.
+    pub outstanding_approvals: u32,
+    /// Number of pending unexecuted revocation proposals targeting this role.
+    pub pending_revocation_proposals: u32,
+    /// Highest approval count among pending revocation council proposals targeting this role.
+    pub revocation_proposal_approvals: u32,
+    /// True if this issuer currently has an unexpired rotation grace window.
+    pub has_active_rotation_grace: bool,
+    /// True if multi-party admin council governance is currently effective.
+    pub council_governance_active: bool,
+    /// True if all prerequisites under the approved revocation policy are satisfied.
+    pub revocation_ready: bool,
+}
+
+impl RoleRevocationReadinessReport {
+    pub fn role_address(&self) -> &Address {
+        &self.role
+    }
+
+    pub fn is_ready(&self) -> bool {
+        self.revocation_ready
+    }
 }
 
 /// A verifier's declared circuit-version window (#343).
@@ -5129,6 +5176,147 @@ impl HarpocratesRegistry {
         env.storage().persistent().get(&DataKey::Issuer(issuer))
     }
 
+    /// Read-only query: assess whether an institutional role can be revoked
+    /// under current governance policy, identifying affected delegations,
+    /// outstanding approvals, and pending revocation proposals (#1193).
+    pub fn get_role_revocation_readiness(env: Env, role: Address) -> RoleRevocationReadinessReport {
+        let is_admin = match env
+            .storage()
+            .persistent()
+            .get::<_, Address>(&DataKey::Admin)
+        {
+            Some(admin) => admin == role,
+            None => false,
+        };
+
+        let issuer_record = env
+            .storage()
+            .persistent()
+            .get::<_, IssuerRecord>(&DataKey::Issuer(role.clone()));
+        let is_issuer = issuer_record.is_some();
+        let is_active_issuer = issuer_record.as_ref().map(|r| r.active).unwrap_or(false);
+
+        let council_opt = get_admin_council_record(&env);
+        let is_council_member = if let Some(ref council) = council_opt {
+            let mut member = false;
+            for m in council.members.iter() {
+                if m == role {
+                    member = true;
+                    break;
+                }
+            }
+            member
+        } else {
+            false
+        };
+
+        let delegations_affected = delegation_count(&env, &role);
+
+        let now = env.ledger().timestamp();
+        let council_active = is_council_active(&env);
+        let council_threshold = council_opt.as_ref().map(|c| c.threshold).unwrap_or(0);
+
+        let council_seq: u32 = env
+            .storage()
+            .persistent()
+            .get(&DataKey::CouncilProposalSeq)
+            .unwrap_or(0);
+
+        let mut outstanding_approvals: u32 = 0;
+        let mut pending_revocation_proposals: u32 = 0;
+        let mut revocation_proposal_approvals: u32 = 0;
+        let mut council_threshold_met = false;
+
+        for id in 1..=council_seq {
+            if let Some(prop) = env
+                .storage()
+                .persistent()
+                .get::<_, CouncilProposal>(&DataKey::CouncilProposal(id))
+            {
+                if !prop.executed && !prop.cancelled && now <= prop.expires_at {
+                    for a in prop.approvals.iter() {
+                        if a == role {
+                            outstanding_approvals = outstanding_approvals.saturating_add(1);
+                            break;
+                        }
+                    }
+                    if prop.action == CouncilAction::RevokeIssuer as u32 && prop.target == role {
+                        pending_revocation_proposals =
+                            pending_revocation_proposals.saturating_add(1);
+                        let app_count = prop.approvals.len();
+                        if app_count > revocation_proposal_approvals {
+                            revocation_proposal_approvals = app_count;
+                        }
+                        if council_active && council_threshold > 0 && app_count >= council_threshold
+                        {
+                            council_threshold_met = true;
+                        }
+                    }
+                }
+            }
+        }
+
+        let timelock_seq: u32 = env
+            .storage()
+            .persistent()
+            .get(&DataKey::ProposalSeq)
+            .unwrap_or(0);
+
+        let mut timelock_ready = false;
+        for id in 1..=timelock_seq {
+            if let Some(prop) = env
+                .storage()
+                .persistent()
+                .get::<_, TimelockProposal>(&DataKey::Proposal(id))
+            {
+                if !prop.executed && !prop.cancelled {
+                    if prop.action == ProposalAction::RevokeIssuer as u32 && prop.target == role {
+                        pending_revocation_proposals =
+                            pending_revocation_proposals.saturating_add(1);
+                        if now >= prop.min_execution_at {
+                            timelock_ready = true;
+                        }
+                    }
+                }
+            }
+        }
+
+        let has_active_rotation_grace = if let Some(rot) =
+            env.storage()
+                .persistent()
+                .get::<_, IssuerRotationRecord>(&DataKey::IssuerRotation(role.clone()))
+        {
+            now < rot.grace_expires_at
+        } else {
+            false
+        };
+
+        let revocation_ready = if is_active_issuer {
+            if council_active {
+                council_threshold_met || timelock_ready
+            } else {
+                true
+            }
+        } else {
+            false
+        };
+
+        RoleRevocationReadinessReport {
+            role,
+            is_issuer,
+            is_active_issuer,
+            is_council_member,
+            is_admin,
+            delegations_affected,
+            outstanding_approvals,
+            pending_revocation_proposals,
+            revocation_proposal_approvals,
+            has_active_rotation_grace,
+            council_governance_active: council_active,
+            revocation_ready,
+        }
+    }
+
     /// Record a verifiable derivative of one or more existing artefacts, and
     /// persist the parent content commitments for privacy-preserving public
     /// boundaries (#332, #333).
@@ -5838,7 +6026,7 @@ impl HarpocratesRegistry {
     /// proof-blob size window, and supported critical-field bitmasks. Safe to
     /// call without authentication and while any registration domain is paused.
     /// No private witness values, nullifiers, or media commitments are surfaced.
-    pub fn get_proof_statement_compatibility(env: Env) -> ProofStatementCompatibilityDescriptor {
+    pub fn get_proof_stmt_compatibility(env: Env) -> ProofStatementCompatibilityDescriptor {
         let (min_circuit_version, max_circuit_version) = get_verifier_circuit_versions_raw(&env);
         let mut schemas: SorobanVec<ProofStatementSchemaDescriptor> = SorobanVec::new(&env);
         for entry in verifier_inputs::SUPPORTED_SCHEMAS.iter() {
@@ -5860,7 +6048,7 @@ impl HarpocratesRegistry {
             min_proof_bytes: verifier_inputs::MIN_PROOF_BYTES,
             max_proof_bytes: verifier_inputs::MAX_PROOF_BYTES,
             supported_critical_fields: verifier_inputs::CRITICAL_FIELDS_ALL_SUPPORTED,
-            fail_closed_on_unknown_critical_fields: true,
+            fail_closed_unknown_critical: true,
             schemas,
         }
     }
@@ -5878,7 +6066,7 @@ impl HarpocratesRegistry {
     /// - [`RejectCode::UnsupportedCriticalField`] (`11`) when any bit in
     ///   `required_critical_fields` is not supported by the selected schema
     ///   (fail-closed on unknown or cross-schema critical fields)
-    pub fn check_proof_statement_compatibility(
+    pub fn check_proof_stmt_compatibility(
         env: Env,
         schema_id: u32,
         verifier_input_version: u32,
@@ -9494,6 +9682,8 @@ mod test_metadata_envelope;
 #[cfg(test)]
 mod test_pause;
 #[cfg(test)]
+mod test_proof_statement_compatibility;
+#[cfg(test)]
 mod test_receipt;
 #[cfg(test)]
 mod test_registration_replay;
@@ -9523,5 +9713,3 @@ mod test_uninitialized;
 mod test_upgrade_compat;
 #[cfg(test)]
 mod test_verifier_versions;
-#[cfg(test)]
-mod test_proof_statement_compatibility;
