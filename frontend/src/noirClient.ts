@@ -1,7 +1,6 @@
 import { UltraHonkBackend } from '@aztec/bb.js'
 import { Noir } from '@noir-lang/noir_js'
 import type { CompiledCircuit } from '@noir-lang/types'
-import { encodeFieldToBytes32Hex, encodePublicInputs, EXPECTED_CIRCUIT_VERSION } from './verifierInputs'
 import { assertArtifactPair, assertProofOutput, CircuitInputError, prepareSilentWitnessInputs, PUBLIC_FRAMES } from './circuitInputSchema'
 import type { SilentWitnessInput } from './circuitInputSchema'
 import {
@@ -10,13 +9,13 @@ import {
   readBoundedCircuitArtifact,
 } from './proofWorkerMemory'
 
-const MAX_AGGREGATION_SIZE = 8
 const AGGREGATED_PUBLIC_INPUT_BYTES = 32 + (MAX_AGGREGATION_SIZE * 128)
 
 import {
   checkAggregationBatchSize,
   encodeFieldToBytes32Hex,
   encodePublicInputs,
+  EXPECTED_CIRCUIT_VERSION,
   MAX_AGGREGATION_SIZE,
   MIN_AGGREGATION_SIZE,
 } from './verifierInputs'

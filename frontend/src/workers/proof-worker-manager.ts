@@ -434,51 +434,9 @@ export class ProofWorkerManager {
    * transferred buffers or parsing payload fields. Returns a clear reload-required
    * error response on mismatch and settles any matching pending request.
    */
-  handleWorkerMessage(
-    rawMessage: unknown,
-    acceptBuffers?: () => readonly ArrayBuffer[]
-  ): ProofWorkerResponse {
-    const candidate = isRecord(rawMessage) ? rawMessage : null;
-    const id = candidate && typeof candidate.id === 'string' ? candidate.id : undefined;
-    const check = validateWorkerProtocolVersion(
-      candidate ? candidate.protocolVersion : undefined,
-      this.protocolVersion
-    );
-
-    if (!check.compatible) {
-      logger.warn('Rejected incompatible worker protocol version', {
-        expectedVersion: check.expectedVersion,
-        receivedVersion: check.receivedVersion,
-        reloadRequired: true,
-      });
-      const mismatchResponse = createProtocolMismatchResponse(check, id);
-      if (id !== undefined) {
-        const handler = this.messageHandlers.get(id);
-        handler?.(mismatchResponse);
-      }
-      return mismatchResponse;
-    }
-
-    // Protocol version verified: safe to accept transferred buffers and dispatch.
-    acceptBuffers?.();
-    const response = candidate as unknown as ProofWorkerResponse;
-    if (id !== undefined) {
-      const handler = this.messageHandlers.get(id);
-      handler?.(response);
-    }
-    return response;
-  }
-
-  getProtocolVersion(): number {
-    return this.protocolVersion;
-  }
-
-  /**
-   * Validate an incoming worker message's protocol version before accepting any
-   * transferred buffers or parsing payload fields. Returns a clear reload-required
-   * error response on mismatch and settles any matching pending request.
-   */
-  handleWorkerMessage(
+  // Renamed from a second `handleWorkerMessage` overload left by merges; the
+  // ownership dispatcher above keeps that name.
+  handleRawWorkerMessage(
     rawMessage: unknown,
     acceptBuffers?: () => readonly ArrayBuffer[]
   ): ProofWorkerResponse {

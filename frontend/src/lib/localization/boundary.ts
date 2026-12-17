@@ -134,7 +134,7 @@ function validateSupportedContract(contract: Contract, context: string): void {
  * Validates that the deployment is valid.
  * Throws HarpocratesError if the deployment is invalid.
  */
-function validateDeployment(deployment: Deployment, context: string): void {
+function validateDeploymentFields(deployment: Deployment, context: string): void {
   if (!deployment.contractAddress || !deployment.blockNumber) {
     logger.warn(`Invalid ${context}: ${context} missing required fields`);
     throw new HarpocratesError(
@@ -180,7 +180,7 @@ export function validateContract(contract: Contract): void {
  */
 export function validateDeployment(deployment: Deployment): void {
   validateSize(deployment.data, MAX_DEPLOYMENT_SIZE, 'deployment');
-  validateDeployment(deployment, 'deployment');
+  validateDeploymentFields(deployment, 'deployment');
 }
 
 /**

@@ -899,7 +899,6 @@ export class BatchVerifier {
 
   public async runBatch(
     files: File[],
-    checkpoint: BatchVerificationCheckpoint,
     onProgress?: (progress: BatchProgress, items: BatchItemResult[]) => void,
     options?: BatchRunOptions,
   ): Promise<{ items: BatchItemResult[]; summary: BatchSummary; checkpoint: BatchVerificationCheckpoint }> {

@@ -83,9 +83,22 @@ export function validateVaultEnvelope(candidate: unknown): VaultEnvelope {
     throw new Error(`Unsupported vault parameter: keyLengthBits "${String(record.keyLengthBits)}"`)
   }
 
+  // Size bound (#1484) is enforced before any hex decoding or key derivation.
+  if (typeof record.ct === 'string' && record.ct.length > MAX_CIPHERTEXT_HEX_LENGTH) {
+    const actualCiphertextBytes = Math.ceil(record.ct.length / 2)
+    throw new VaultEnvelopeSizeError(
+      `Vault ciphertext exceeds maximum size of ${MAX_VAULT_CIPHERTEXT_BYTES} bytes (got ${actualCiphertextBytes} bytes)`,
+      actualCiphertextBytes,
+      MAX_VAULT_CIPHERTEXT_BYTES
+    )
+  }
+
   const salt = assertHexField(record.salt, 'salt', VAULT_FORMAT_COMPATIBILITY.kdf.saltBytes)
   const iv = assertHexField(record.iv, 'iv', VAULT_FORMAT_COMPATIBILITY.cipher.ivBytes)
   const ct = assertHexField(record.ct, 'ct')
+  if (ct.length < MIN_CIPHERTEXT_HEX_LENGTH) {
+    throw new Error('Vault corrupted: invalid ciphertext encoding')
+  }
 
   return {
     v: record.v,
@@ -109,61 +122,6 @@ export class VaultEnvelopeSizeError extends Error {
     this.name = 'VaultEnvelopeSizeError'
     this.actualBytes = actualBytes
     this.maxBytes = maxBytes
-  }
-}
-
-/**
- * Validates a parsed vault envelope object and enforces ciphertext size bounds
- * before hex decoding or key derivation.
- */
-export function validateVaultEnvelope(candidate: unknown): VaultEnvelope {
-  if (!candidate || typeof candidate !== 'object' || Array.isArray(candidate)) {
-    throw new Error('Vault corrupted: unable to parse envelope')
-  }
-
-  const record = candidate as Record<string, unknown>
-  if (record.v !== VAULT_VERSION) {
-    throw new Error(`Unsupported vault version: ${String(record.v)}`)
-  }
-
-  if (
-    typeof record.salt !== 'string' ||
-    typeof record.iv !== 'string' ||
-    typeof record.ct !== 'string'
-  ) {
-    throw new Error('Vault corrupted: malformed envelope fields')
-  }
-
-  if (record.ct.length > MAX_CIPHERTEXT_HEX_LENGTH) {
-    const actualCiphertextBytes = Math.ceil(record.ct.length / 2)
-    throw new VaultEnvelopeSizeError(
-      `Vault ciphertext exceeds maximum size of ${MAX_VAULT_CIPHERTEXT_BYTES} bytes (got ${actualCiphertextBytes} bytes)`,
-      actualCiphertextBytes,
-      MAX_VAULT_CIPHERTEXT_BYTES
-    )
-  }
-
-  if (record.salt.length !== SALT_HEX_LENGTH || !HEX_PATTERN.test(record.salt)) {
-    throw new Error('Vault corrupted: invalid salt encoding')
-  }
-
-  if (record.iv.length !== IV_HEX_LENGTH || !HEX_PATTERN.test(record.iv)) {
-    throw new Error('Vault corrupted: invalid iv encoding')
-  }
-
-  if (
-    record.ct.length < MIN_CIPHERTEXT_HEX_LENGTH ||
-    record.ct.length % 2 !== 0 ||
-    !HEX_PATTERN.test(record.ct)
-  ) {
-    throw new Error('Vault corrupted: invalid ciphertext encoding')
-  }
-
-  return {
-    v: VAULT_VERSION,
-    salt: record.salt,
-    iv: record.iv,
-    ct: record.ct,
   }
 }
 
