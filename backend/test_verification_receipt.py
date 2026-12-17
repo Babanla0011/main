@@ -312,3 +312,27 @@ def test_compare_time_bounds_presentation_only_difference():
     
     assert report["identical"] is True
     # Time bounds are derived from time source types, so identical sources = identical bounds
+
+
+def test_rejects_unsupported_critical_extension_in_metadata():
+    critical = context()
+    critical["extensions"] = {
+        "critical": ["x-unknown-required"],
+        "x-unknown-required": {"mode": "strict"},
+    }
+
+    with pytest.raises(ValueError, match="x-unknown-required"):
+        build_verification_receipt(critical)
+
+
+def test_preserves_compatible_optional_extension_fields():
+    optional = context()
+    optional["extensions"] = {
+        "critical": [],
+        "x-display-hint": {"locale": "en-US"},
+    }
+
+    receipt = build_verification_receipt(optional)
+
+    assert receipt["extensions"]["x-display-hint"] == {"locale": "en-US"}
+    assert receipt["extensions"]["critical"] == []
