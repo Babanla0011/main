@@ -1,6 +1,34 @@
 import type { BatchItemResult } from './batchVerifier'
 import type { ProofManifest } from './proofManifest'
 
+export type StatementConflict = {
+  identifier: string
+  identifierType: 'videoHash' | 'metadataHash' | 'proofId'
+  firstFileName: string
+  conflictingFileName: string
+  reason: string
+}
+
+/**
+ * Error thrown when a batch export is rejected due to duplicate conflicting
+ * statement identifiers across result rows.
+ */
+export class BatchExportConflictError extends Error {
+  readonly conflicts: StatementConflict[]
+
+  constructor(conflicts: StatementConflict[]) {
+    const summary = conflicts
+      .map(
+        (c) =>
+          `${c.identifierType} "${c.identifier}" (${c.firstFileName} vs ${c.conflictingFileName}): ${c.reason}`,
+      )
+      .join('; ')
+    super(`Batch export rejected due to conflicting statement identifiers: ${summary}`)
+    this.name = 'BatchExportConflictError'
+    this.conflicts = conflicts
+  }
+}
+
 export type CleanBatchReportItem = {
   fileName: string
   fileSizeBytes: number
@@ -22,6 +50,120 @@ export type ReceiptCollection = {
   exportedAt: string
   totalItems: number
   receipts: ProofManifest[]
+}
+
+/**
+ * Detects contradictory result rows that share a statement identifier
+ * (`videoHash`, `metadataHash`, or `manifest.proofId`) with conflicting
+ * verification outcomes or claims.
+ *
+ * Rows marked with `status === 'duplicate'` are excluded from conflict checks
+ * because they represent expected duplicate-file detections from batch hashing.
+ */
+export function detectConflictingStatements(results: BatchItemResult[]): StatementConflict[] {
+  const conflicts: StatementConflict[] = []
+  const byVideoHash = new Map<string, BatchItemResult>()
+  const byMetadataHash = new Map<string, BatchItemResult>()
+  const byProofId = new Map<string, BatchItemResult>()
+
+  for (const item of results) {
+    if (item.status === 'duplicate') {
+      continue
+    }
+
+    if (item.videoHash) {
+      const existing = byVideoHash.get(item.videoHash)
+      if (existing) {
+        const diff = describeRowConflict(existing, item)
+        if (diff) {
+          conflicts.push({
+            identifier: item.videoHash,
+            identifierType: 'videoHash',
+            firstFileName: existing.fileName,
+            conflictingFileName: item.fileName,
+            reason: diff,
+          })
+        }
+      } else {
+        byVideoHash.set(item.videoHash, item)
+      }
+    }
+
+    if (item.metadataHash) {
+      const existing = byMetadataHash.get(item.metadataHash)
+      if (existing) {
+        const diff = describeRowConflict(existing, item)
+        if (diff) {
+          conflicts.push({
+            identifier: item.metadataHash,
+            identifierType: 'metadataHash',
+            firstFileName: existing.fileName,
+            conflictingFileName: item.fileName,
+            reason: diff,
+          })
+        }
+      } else {
+        byMetadataHash.set(item.metadataHash, item)
+      }
+    }
+
+    const proofId = item.manifest?.proofId
+    if (proofId) {
+      const existing = byProofId.get(proofId)
+      if (existing) {
+        const diff = describeManifestConflict(existing, item)
+        if (diff) {
+          conflicts.push({
+            identifier: proofId,
+            identifierType: 'proofId',
+            firstFileName: existing.fileName,
+            conflictingFileName: item.fileName,
+            reason: diff,
+          })
+        }
+      } else {
+        byProofId.set(proofId, item)
+      }
+    }
+  }
+
+  return conflicts
+}
+
+function describeRowConflict(a: BatchItemResult, b: BatchItemResult): string | null {
+  const diffs: string[] = []
+  if (a.status !== b.status) diffs.push(`status (${a.status} vs ${b.status})`)
+  if (a.videoHash !== b.videoHash) diffs.push(`videoHash (${a.videoHash} vs ${b.videoHash})`)
+  if (a.metadataHash !== b.metadataHash) diffs.push(`metadataHash (${a.metadataHash} vs ${b.metadataHash})`)
+  if (a.sourceHash !== b.sourceHash) diffs.push(`sourceHash (${a.sourceHash} vs ${b.sourceHash})`)
+  if (a.tier !== b.tier) diffs.push(`tier (${a.tier} vs ${b.tier})`)
+  if (a.chainStatus !== b.chainStatus) diffs.push(`chainStatus (${a.chainStatus} vs ${b.chainStatus})`)
+  return diffs.length > 0 ? `conflicting ${diffs.join(', ')}` : null
+}
+
+function describeManifestConflict(a: BatchItemResult, b: BatchItemResult): string | null {
+  const ma = a.manifest
+  const mb = b.manifest
+  if (!ma || !mb) return null
+  const diffs: string[] = []
+  if (ma.videoHash !== mb.videoHash) diffs.push(`videoHash (${ma.videoHash} vs ${mb.videoHash})`)
+  if (ma.metadataHash !== mb.metadataHash) diffs.push(`metadataHash (${ma.metadataHash} vs ${mb.metadataHash})`)
+  if (ma.tier !== mb.tier) diffs.push(`tier (${ma.tier} vs ${mb.tier})`)
+  if (ma.contractId !== mb.contractId) diffs.push(`contractId (${ma.contractId} vs ${mb.contractId})`)
+  return diffs.length > 0 ? `conflicting manifest ${diffs.join(', ')}` : null
+}
+
+/**
+ * Validates batch results before serialization, throwing
+ * {@link BatchExportConflictError} if any duplicate conflicting statement
+ * identifiers are found. Preserves and returns valid unique results.
+ */
+export function validateBatchExportResults(results: BatchItemResult[]): BatchItemResult[] {
+  const conflicts = detectConflictingStatements(results)
+  if (conflicts.length > 0) {
+    throw new BatchExportConflictError(conflicts)
+  }
+  return results
 }
 
 /**
@@ -47,9 +189,12 @@ export function sanitizeBatchResults(results: BatchItemResult[]): CleanBatchRepo
 
 /**
  * Export privacy-safe JSON representation of batch results.
+ * Throws {@link BatchExportConflictError} if duplicate conflicting statement
+ * identifiers are detected.
  */
 export function exportBatchJSON(results: BatchItemResult[]): string {
-  const clean = sanitizeBatchResults(results)
+  const validated = validateBatchExportResults(results)
+  const clean = sanitizeBatchResults(validated)
   const report = {
     protocol: 'harpocrates-batch-report',
     version: 1,
@@ -62,9 +207,12 @@ export function exportBatchJSON(results: BatchItemResult[]): string {
 
 /**
  * Export privacy-safe CSV representation of batch results.
+ * Throws {@link BatchExportConflictError} if duplicate conflicting statement
+ * identifiers are detected.
  */
 export function exportBatchCSV(results: BatchItemResult[]): string {
-  const clean = sanitizeBatchResults(results)
+  const validated = validateBatchExportResults(results)
+  const clean = sanitizeBatchResults(validated)
   const headers = [
     'File Name',
     'Size (Bytes)',
@@ -100,11 +248,14 @@ export function exportBatchCSV(results: BatchItemResult[]): string {
 
 /**
  * Export standalone collection of valid ProofManifest receipts from the batch.
+ * Throws {@link BatchExportConflictError} if duplicate conflicting statement
+ * identifiers are detected.
  */
 export function exportReceiptCollection(results: BatchItemResult[]): string {
+  const validated = validateBatchExportResults(results)
   const manifests: ProofManifest[] = []
 
-  for (const item of results) {
+  for (const item of validated) {
     if (item.manifest) {
       manifests.push(item.manifest)
     } else if (item.status === 'confirmed' && item.videoHash && item.metadataHash && item.tier) {
