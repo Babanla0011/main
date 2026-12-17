@@ -4,6 +4,7 @@ import os
 import tempfile
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from typing import Any
 
 from register_auth import ScopedKey, parse_scoped_keys
 
@@ -11,7 +12,7 @@ from register_auth import ScopedKey, parse_scoped_keys
 @dataclass(frozen=True)
 class AppConfig:
     app_env: str
-    def redacted_summary(self) -> dict[str, any]:
+    def redacted_summary(self) -> dict[str, Any]:
         """Return a dict representation of the config where secret fields are redacted.
         Secret fields (API keys, endpoints, tokens) are replaced with a boolean indicating
         presence (True if set, False otherwise). Non‑secret fields retain their original
@@ -91,6 +92,9 @@ class AppConfig:
     # This limits the total temporary disk space a single tenant can reserve
     # for in-flight uploads.
     upload_temp_budget_bytes: int | None = None
+    # Index rebuild dry-run: build a temporary projection and report diffs only.
+    index_rebuild_dry_run_enabled: bool = False
+    index_rebuild_dry_run_max_events: int = 100_000
 
     registration_reconcile_state_dir: str = ""
     stellar_network_passphrase: str = ""
@@ -181,6 +185,8 @@ def load_config() -> AppConfig:
             or ""
         ),
         upload_temp_budget_bytes=_optional_nonnegative_int_env("UPLOAD_TEMP_BUDGET_BYTES"),
+        index_rebuild_dry_run_enabled=_bool_env("INDEX_REBUILD_DRY_RUN_ENABLED", False),
+        index_rebuild_dry_run_max_events=_int_env("INDEX_REBUILD_DRY_RUN_MAX_EVENTS", 100_000),
     )
 
 

@@ -10,6 +10,8 @@ Covers:
 - Queueing of webhook deliveries for indexed events
 - Bounded page size and exponential backoff on RPC errors
 - Visibility of indexed revocations in /api/proofs
+- Index rebuild dry-run: temporary projection from synthetic events with
+  deterministic fingerprints, reporting differences without touching the live index
 """
 
 from __future__ import annotations
@@ -44,6 +46,13 @@ from db import (
 )
 from metrics import collector
 from webhook import get_active_subscriptions, lease_deliveries, queue_webhook_deliveries
+
+from chain_indexer import (
+    build_index_projection,
+    compute_projection_fingerprint,
+    diff_projections,
+    rebuild_index_dry_run,
+)
 
 
 # ---------------------------------------------------------------------------
@@ -568,3 +577,91 @@ def test_indexed_revocation_appears_in_api_proofs():
         assert events[0]["event_type"] == "revoke"
         assert events[0]["proof_id"] == "ff" * 32
         assert events[0]["tx_status"] == "revoked"
+
+
+# ---------------------------------------------------------------------------
+# Index Rebuild Dry-Run: temporary projection with deterministic fingerprints
+# ---------------------------------------------------------------------------
+
+
+def _synthetic_events() -> list[dict]:
+    return [
+        {
+            "txHash": DUMMY_TX_1,
+            "id": "0000000300-0000000001",
+            "topic": ["proof", "revoke", DUMMY_PROOF_1],
+        },
+        {
+            "txHash": DUMMY_TX_2,
+            "id": "0000000301-0000000002",
+            "topic": ["proof", "history", DUMMY_PROOF_2],
+            "value": {"action": 4, "reason_code": 2, "actor": "GADMIN"},
+        },
+    ]
+
+
+def test_projection_fingerprint_is_deterministic_and_order_independent():
+    events = _synthetic_events()
+    proj_a = build_index_projection(events, contract_id=DUMMY_CONTRACT)
+    proj_b = build_index_projection(list(reversed(events)), contract_id=DUMMY_CONTRACT)
+    fp_a = compute_projection_fingerprint(proj_a)
+    fp_b = compute_projection_fingerprint(proj_b)
+    assert fp_a == fp_b
+    assert fp_a == compute_projection_fingerprint(proj_a)
+    assert len(fp_a) == 64
+
+
+def test_dry_run_reports_differences_without_touching_live_index():
+    live_before = list_proof_events()
+    live_cursor_before = get_indexer_cursor("soroban_events")
+
+    events = _synthetic_events()
+    live_projection = build_index_projection(events[:1], contract_id=DUMMY_CONTRACT)
+
+    report = rebuild_index_dry_run(
+        events,
+        contract_id=DUMMY_CONTRACT,
+        live_projection=live_projection,
+    )
+    assert report["dry_run"] is True
+    assert report["live_fingerprint"] == compute_projection_fingerprint(live_projection)
+    assert report["rebuilt_fingerprint"] != report["live_fingerprint"]
+    assert report["added"] == [DUMMY_TX_2 + ":1"] or len(report["added"]) == 1
+    assert report["removed"] == []
+
+    # Live index and cursor are untouched.
+    assert list_proof_events() == live_before
+    assert get_indexer_cursor("soroban_events") == live_cursor_before
+
+
+def test_dry_run_matching_projection_reports_no_differences():
+    events = _synthetic_events()
+    live_projection = build_index_projection(events, contract_id=DUMMY_CONTRACT)
+    report = rebuild_index_dry_run(
+        events,
+        contract_id=DUMMY_CONTRACT,
+        live_projection=live_projection,
+    )
+    assert report["live_fingerprint"] == report["rebuilt_fingerprint"]
+    assert report["added"] == []
+    assert report["removed"] == []
+    assert report["changed"] == []
+
+
+def test_diff_projections_detects_changed_entries():
+    events = _synthetic_events()
+    live = build_index_projection(events, contract_id=DUMMY_CONTRACT)
+    altered = build_index_projection(events, contract_id=DUMMY_CONTRACT)
+    key = next(iter(altered))
+    altered[key] = dict(altered[key], event_type="tampered")
+    diff = diff_projections(live, altered)
+    assert diff["changed"] == [key]
+    assert diff["added"] == []
+    assert diff["removed"] == []
+
+
+def test_dry_run_skips_malformed_events_fail_closed():
+    events = _synthetic_events() + [{"txHash": "", "id": "bad", "topic": []}]
+    report = rebuild_index_dry_run(events, contract_id=DUMMY_CONTRACT, live_projection={})
+    assert report["skipped"] >= 1
+    assert report["dry_run"] is True

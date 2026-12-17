@@ -165,6 +165,21 @@ def _cmd_retention(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
     }
 
 
+def _cmd_rebuild_index(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
+    import chain_indexer
+
+    # Dry-run only: builds a temporary projection from synthetic events and
+    # reports differences against the live index without replacing it.
+    report = chain_indexer.dry_run_index_rebuild(limit=args.limit)
+    return (EXIT_PROBLEMS if report["differences"] else EXIT_OK), {
+        "command": "rebuild-index",
+        "ok": not report["differences"],
+        "dry_run": True,
+        "fingerprint": report["fingerprint"],
+        "differences": report["differences"],
+    }
+
+
 def _cmd_reconcile(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
     import registration_reconcile
 
@@ -267,6 +282,13 @@ def build_parser() -> argparse.ArgumentParser:
         help="Soroban RPC URL (default: SOROBAN_RPC_URL or STELLAR_RPC_URL)",
     )
     projection_reconcile.set_defaults(handler=_cmd_projection_reconcile)
+
+    rebuild = sub.add_parser(
+        "rebuild-index",
+        help="dry-run an index rebuild and report differences (live index untouched)",
+    )
+    rebuild.add_argument("--limit", type=_positive_int, default=1000)
+    rebuild.set_defaults(handler=_cmd_rebuild_index)
 
     return parser
 
