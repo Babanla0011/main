@@ -10,6 +10,11 @@ An unavailable RPC/Horizon dependency is an operational condition, not evidence
 invalidity. In that case the pending intent is preserved (no durable write), and
 the result carries the retryable code ``rpc_unavailable``.
 
+Race handling: duplicate submissions, delayed indexing and replaced workers all
+converge on a single authoritative terminal status per transaction hash. Once a
+row reaches a terminal status, later reconciliations (from duplicate jobs or a
+replacement worker) observe that status and do not overwrite it unless forced.
+
 Privacy: logs and API responses never include media, metadata envelopes,
 witness values, credentials, or private keys — only status codes and truncated
 transaction hash prefixes.
@@ -126,6 +131,9 @@ def reconcile_registration(
     - Horizon dependency failures → status ``error`` with retryable code
       ``rpc_unavailable``; the pending intent is preserved (no durable write)
     - Terminal rows are left unchanged unless ``force`` is true
+    - Terminal writes are conditional at the storage layer, so when duplicate
+      or replacement workers race, exactly one terminal write wins and the
+      losers report ``updated: false`` with the authoritative stored status
     """
     if transport is not None:
         # Checkpoint form (#1600): reconcile_registration(store, transport, deployment).
@@ -179,6 +187,15 @@ def reconcile_registration(
 
     if verification.status in TERMINAL_STATUSES:
         updated = bool(update_tx_status(normalized, verification.status, force=force))
+        if not updated and not force:
+            # Another worker (duplicate job or replacement) already committed a
+            # terminal status. Treat that stored value as authoritative.
+            verification = TxVerificationResult(
+                status=previous_status or verification.status,
+                reason="already_terminal",
+                confirmations=verification.confirmations,
+                ledger=verification.ledger,
+            )
         LOGGER.info(
             "registration_reconcile_terminal tx=%s status=%s reason=%s updated=%s",
             _short_hash(normalized),
