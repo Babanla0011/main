@@ -10,6 +10,10 @@ from flask import Response, jsonify, request
 from db import Jsonb, get_connection
 
 
+class RetryableOperationalError(RuntimeError):
+    """Operational outage (e.g. chain RPC unavailable): never cached as a result (#1541)."""
+
+
 # Table: idempotency_records
 # Columns:
 #   id SERIAL PRIMARY KEY

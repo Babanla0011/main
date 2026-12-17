@@ -22,7 +22,7 @@ import {
 } from '../workers/proofWorkerClient'
 import { hashFileInWorker } from '../workers/fileHashWorkerClient'
 import { appConfig } from '../config'
-import { CIRCUIT_INPUT_SCHEMA_VERSION, silentWitnessEpoch } from '../circuitInputSchema'
+import { silentWitnessEpoch } from '../circuitInputSchema'
 import {
   buildProofPreparationPreview,
   PROOF_PREPARATION_VERIFIER_SCOPE,

@@ -8653,7 +8653,6 @@ fn count_pending_proposals(env: &Env) -> u32 {
     pending
 }
 
-
 // ---------------------------------------------------------------------------
 // Role-change intent digest (#1184)
 // ---------------------------------------------------------------------------
@@ -8680,7 +8679,7 @@ fn intent_digest(
     pre.extend_from_slice(&action.to_be_bytes());
     let target_xdr = target.clone().to_xdr(env);
     pre.append(&target_xdr);
-    pre.append(payload);
+    pre.extend_from_array(&payload.to_array());
     env.crypto().sha256(&pre).into()
 }
 

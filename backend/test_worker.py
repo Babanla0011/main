@@ -42,8 +42,6 @@ def _write_text(storage, job_id, name, content):
     return str(path)
 
 
-_write_text = _write_input
-
 
 def _write_bytes(storage, job_id, name, content):
     path = Path(storage.get_job_input_path(job_id, name))

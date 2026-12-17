@@ -162,6 +162,8 @@ call can succeed.
 | 110 | `InvalidSealThreshold` | malformed | no | `required_approvals` is zero or exceeds `max_signers`. |
 | 111 | `SealSignerSetTooLarge` | oversized | no | `max_signers` or the signer set exceeds the configured limit. |
 | 112 | `SealAlreadyFinalized` | conflict | no | The threshold seal for this proof has already been finalized. |
+| 113 | `IntentDigestMismatch` | state | no | The stored role-change intent digest does not match the proposal parameters. |
+| 114 | `MissingIntentDigest` | state | no | The proposal has no stored intent digest, so execution is refused (fail-closed). |
 
 ## Privacy Rules
 

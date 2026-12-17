@@ -5,7 +5,7 @@
 
 use super::*;
 use soroban_sdk::{
-    testutils::{Address as _, Events as _},
+    testutils::{Address as _, Events as _, Ledger as _},
     Address, BytesN, Env,
 };
 
@@ -333,7 +333,6 @@ fn update_issuer_metadata_fails_for_non_admin_caller() {
     client.update_issuer_metadata(&stranger, &issuer, &b32(&env, 0x33));
 }
 
-
 // ---------------------------------------------------------------------------
 // Role-change intent digest (#1184)
 // ---------------------------------------------------------------------------
@@ -353,7 +352,8 @@ fn council_intent_digest_happy_path_sets_verifier() {
     members.push_back(m1.clone());
     members.push_back(m2.clone());
     client.set_admin_council(&admin, &members, &2u32);
-    env.ledger().set_timestamp(1_000);
+    env.ledger()
+        .set_timestamp(DEFAULT_TIMELOCK_MIN_DELAY_SECS + 1_000); // council activates after the timelock
     let target = Address::generate(&env);
     let payload = b32(&env, 0x01);
     let id = client.propose_council_action(&m1, &1u32, &target, &payload);
@@ -374,7 +374,8 @@ fn council_execute_rejects_substituted_target() {
     members.push_back(m1.clone());
     members.push_back(m2.clone());
     client.set_admin_council(&admin, &members, &2u32);
-    env.ledger().set_timestamp(1_000);
+    env.ledger()
+        .set_timestamp(DEFAULT_TIMELOCK_MIN_DELAY_SECS + 1_000); // council activates after the timelock
     let target = Address::generate(&env);
     let payload = b32(&env, 0x01);
     let id = client.propose_council_action(&m1, &1u32, &target, &payload);
@@ -382,9 +383,15 @@ fn council_execute_rejects_substituted_target() {
     client.approve_council_proposal(&m2, &id);
     // Attacker substitutes the target on the stored proposal.
     env.as_contract(&contract_id, || {
-        let mut p: CouncilProposal = env.storage().persistent().get(&DataKey::CouncilProposal(id)).unwrap();
+        let mut p: CouncilProposal = env
+            .storage()
+            .persistent()
+            .get(&DataKey::CouncilProposal(id))
+            .unwrap();
         p.target = Address::generate(&env);
-        env.storage().persistent().set(&DataKey::CouncilProposal(id), &p);
+        env.storage()
+            .persistent()
+            .set(&DataKey::CouncilProposal(id), &p);
     });
     client.execute_council_proposal(&m2, &id);
 }
@@ -400,16 +407,23 @@ fn council_execute_rejects_substituted_payload() {
     members.push_back(m1.clone());
     members.push_back(m2.clone());
     client.set_admin_council(&admin, &members, &2u32);
-    env.ledger().set_timestamp(1_000);
+    env.ledger()
+        .set_timestamp(DEFAULT_TIMELOCK_MIN_DELAY_SECS + 1_000); // council activates after the timelock
     let target = Address::generate(&env);
     let payload = b32(&env, 0x01);
     let id = client.propose_council_action(&m1, &1u32, &target, &payload);
     client.approve_council_proposal(&m1, &id);
     client.approve_council_proposal(&m2, &id);
     env.as_contract(&contract_id, || {
-        let mut p: CouncilProposal = env.storage().persistent().get(&DataKey::CouncilProposal(id)).unwrap();
+        let mut p: CouncilProposal = env
+            .storage()
+            .persistent()
+            .get(&DataKey::CouncilProposal(id))
+            .unwrap();
         p.payload = b32(&env, 0xFF);
-        env.storage().persistent().set(&DataKey::CouncilProposal(id), &p);
+        env.storage()
+            .persistent()
+            .set(&DataKey::CouncilProposal(id), &p);
     });
     client.execute_council_proposal(&m2, &id);
 }
@@ -425,16 +439,23 @@ fn council_execute_rejects_substituted_action() {
     members.push_back(m1.clone());
     members.push_back(m2.clone());
     client.set_admin_council(&admin, &members, &2u32);
-    env.ledger().set_timestamp(1_000);
+    env.ledger()
+        .set_timestamp(DEFAULT_TIMELOCK_MIN_DELAY_SECS + 1_000); // council activates after the timelock
     let target = Address::generate(&env);
     let payload = b32(&env, 0x01);
     let id = client.propose_council_action(&m1, &1u32, &target, &payload);
     client.approve_council_proposal(&m1, &id);
     client.approve_council_proposal(&m2, &id);
     env.as_contract(&contract_id, || {
-        let mut p: CouncilProposal = env.storage().persistent().get(&DataKey::CouncilProposal(id)).unwrap();
+        let mut p: CouncilProposal = env
+            .storage()
+            .persistent()
+            .get(&DataKey::CouncilProposal(id))
+            .unwrap();
         p.action = 2u32;
-        env.storage().persistent().set(&DataKey::CouncilProposal(id), &p);
+        env.storage()
+            .persistent()
+            .set(&DataKey::CouncilProposal(id), &p);
     });
     client.execute_council_proposal(&m2, &id);
 }
@@ -450,14 +471,17 @@ fn council_execute_rejects_missing_intent() {
     members.push_back(m1.clone());
     members.push_back(m2.clone());
     client.set_admin_council(&admin, &members, &2u32);
-    env.ledger().set_timestamp(1_000);
+    env.ledger()
+        .set_timestamp(DEFAULT_TIMELOCK_MIN_DELAY_SECS + 1_000); // council activates after the timelock
     let target = Address::generate(&env);
     let payload = b32(&env, 0x01);
     let id = client.propose_council_action(&m1, &1u32, &target, &payload);
     client.approve_council_proposal(&m1, &id);
     client.approve_council_proposal(&m2, &id);
     env.as_contract(&contract_id, || {
-        env.storage().persistent().remove(&DataKey::CouncilIntent(id));
+        env.storage()
+            .persistent()
+            .remove(&DataKey::CouncilIntent(id));
     });
     client.execute_council_proposal(&m2, &id);
 }
@@ -470,7 +494,7 @@ fn timelock_intent_digest_happy_path() {
     let target = Address::generate(&env);
     let payload = b32(&env, 0x01);
     let id = client.propose_timelocked_action(&admin, &1u32, &target, &payload);
-    let delay = client.get_timelock_min_delay();
+    let delay = client.get_timelock_min_delay_secs();
     env.ledger().set_timestamp(1_000 + delay + 1);
     client.execute_timelocked_proposal(&admin, &id);
     assert_eq!(client.get_verifier(), Some(target));
@@ -485,10 +509,14 @@ fn timelock_execute_rejects_substituted_target() {
     let target = Address::generate(&env);
     let payload = b32(&env, 0x01);
     let id = client.propose_timelocked_action(&admin, &1u32, &target, &payload);
-    let delay = client.get_timelock_min_delay();
+    let delay = client.get_timelock_min_delay_secs();
     env.ledger().set_timestamp(1_000 + delay + 1);
     env.as_contract(&contract_id, || {
-        let mut p: TimelockProposal = env.storage().persistent().get(&DataKey::Proposal(id)).unwrap();
+        let mut p: TimelockProposal = env
+            .storage()
+            .persistent()
+            .get(&DataKey::Proposal(id))
+            .unwrap();
         p.target = Address::generate(&env);
         env.storage().persistent().set(&DataKey::Proposal(id), &p);
     });
@@ -504,10 +532,12 @@ fn timelock_execute_rejects_missing_intent() {
     let target = Address::generate(&env);
     let payload = b32(&env, 0x01);
     let id = client.propose_timelocked_action(&admin, &1u32, &target, &payload);
-    let delay = client.get_timelock_min_delay();
+    let delay = client.get_timelock_min_delay_secs();
     env.ledger().set_timestamp(1_000 + delay + 1);
     env.as_contract(&contract_id, || {
-        env.storage().persistent().remove(&DataKey::TimelockIntent(id));
+        env.storage()
+            .persistent()
+            .remove(&DataKey::TimelockIntent(id));
     });
     client.execute_timelocked_proposal(&admin, &id);
 }
@@ -522,7 +552,11 @@ fn emergency_timelock_execute_rejects_substituted_target() {
     let payload = b32(&env, 0x01);
     let id = client.propose_timelocked_action(&admin, &1u32, &target, &payload);
     env.as_contract(&contract_id, || {
-        let mut p: TimelockProposal = env.storage().persistent().get(&DataKey::Proposal(id)).unwrap();
+        let mut p: TimelockProposal = env
+            .storage()
+            .persistent()
+            .get(&DataKey::Proposal(id))
+            .unwrap();
         p.target = Address::generate(&env);
         env.storage().persistent().set(&DataKey::Proposal(id), &p);
     });
