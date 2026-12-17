@@ -276,7 +276,7 @@ describe('CredentialVault', () => {
     const securityErr = Object.assign(new Error('SecurityError: blocked reading cred-secret-xyz'), {
       name: 'SecurityError',
     })
-    vi.spyOn(Storage.prototype, 'getItem').mockImplementationOnce(() => {
+    vi.spyOn(window.localStorage, 'getItem').mockImplementationOnce(() => {
       throw securityErr
     })
 

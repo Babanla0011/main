@@ -16,6 +16,7 @@ import { describe, it, expect, vi, beforeEach } from 'vitest'
 import { render, screen } from '@testing-library/react'
 import { StudioView } from './StudioView'
 import type { UseEvidenceReturn } from '../hooks/useEvidence'
+import { buildProofPreparationPreview } from '../proofPreparationPreview'
 import type { UseVerificationReturn } from '../hooks/useVerification'
 import type { ProofPackage } from '../types'
 
@@ -79,6 +80,7 @@ function makeEvidence(overrides: Partial<UseEvidenceReturn>): UseEvidenceReturn 
     registerProof: vi.fn(),
     cancelEvidence: vi.fn(),
     cancelProving: vi.fn(),
+    proofPreparation: buildProofPreparationPreview({ proof: null, tier: 'silent' }),
     ...overrides,
   }
 }
