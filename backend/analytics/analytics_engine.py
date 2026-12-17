@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 import threading
 import time
 from dataclasses import dataclass, field
@@ -206,7 +207,15 @@ class AnalyticsEngine:
         if log_processor is not None:
             self.log_processor = log_processor
         elif LogProcessor is not None:
-            self.log_processor = LogProcessor(redaction_engine=self.redaction)
+            consent_policy_revision = None
+            if self.config is not None and getattr(
+                getattr(self.config, "export", None), "include_consent_policy_revision", True
+            ):
+                consent_policy_revision = getattr(self.config, "consent_policy_revision", None)
+            self.log_processor = LogProcessor(
+                redaction_engine=self.redaction,
+                consent_policy_revision=consent_policy_revision,
+            )
         else:
             self.log_processor = None
 
