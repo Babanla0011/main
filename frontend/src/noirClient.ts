@@ -63,38 +63,6 @@ let mainCircuitPromise: Promise<LoadedCircuit> | null = null
 let aggregatorCircuitPromise: Promise<LoadedCircuit> | null = null
 let aggregatorHelperCircuitPromise: Promise<LoadedCircuit> | null = null
 
-async function loadCircuit(path: string): Promise<CompiledCircuit> {
-  const response = await fetch(path, { cache: 'no-store' })
-  if (!response.ok) {
-    throw new Error(`Unable to load Noir circuit artifact: ${path}`)
-  }
-  return (await response.json()) as CompiledCircuit
-}
-
-async function loadHelperCircuit(): Promise<CompiledCircuit> {
-  helperCircuitPromise ??= loadCircuit('/noir/silent_witness_helper.json')
-  return helperCircuitPromise
-}
-
-async function loadMainCircuit(): Promise<CompiledCircuit> {
-  mainCircuitPromise ??= loadCircuit('/noir/silent_witness.json')
-  return mainCircuitPromise
-}
-
-async function loadAggregatorCircuit(): Promise<CompiledCircuit> {
-  aggregatorCircuitPromise ??= loadCircuit('/noir/silent_witness_aggregator.json')
-  return aggregatorCircuitPromise
-}
-
-async function loadAggregatorHelperCircuit(): Promise<CompiledCircuit> {
-  aggregatorHelperCircuitPromise ??= loadCircuit('/noir/silent_witness_aggregator_helper.json')
-  return aggregatorHelperCircuitPromise
-}
-
-function bytesToHex(bytes: Uint8Array): string {
-  return Array.from(bytes, (byte) => byte.toString(16).padStart(2, '0')).join('')
-}
-
 /**
  * Generate a Silent Witness Noir/UltraHonk proof.
  *
@@ -364,24 +332,3 @@ async function sha256(input: string): Promise<string> {
   return bytesToHex(new Uint8Array(hash))
 }
 
-async function loadHelperCircuit() {
-  helperCircuitPromise ??= loadCircuit('/noir/silent_witness_helper.json')
-  return helperCircuitPromise
-}
-
-async function loadMainCircuit() {
-  mainCircuitPromise ??= loadCircuit('/noir/silent_witness.json')
-  return mainCircuitPromise
-}
-
-async function loadCircuit(path: string) {
-  const response = await fetch(path, { cache: 'no-store' })
-  if (!response.ok) {
-    throw new Error(`Unable to load Noir circuit artifact: ${path}`)
-  }
-  return (await response.json()) as CompiledCircuit
-}
-
-function bytesToHex(bytes: Uint8Array) {
-  return Array.from(bytes, (byte) => byte.toString(16).padStart(2, '0')).join('')
-}

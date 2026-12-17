@@ -503,7 +503,7 @@ const FICTIVES: Record<FixtureName, LineageTranscriptFixture> = {
 }
 
 function requireFixture(name: FixtureName): LineageTranscriptFixture {
-  const fixture = FICTURES[name]
+  const fixture = FICTIVES[name]
   if (!fixture) throw new Error(`unknown transcript fixture: ${name}`)
   return fixture
 }

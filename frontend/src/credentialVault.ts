@@ -388,20 +388,12 @@ export class StorageUnavailableError extends Error {
 // BroadcastChannel for vault lock events
 export const VAULT_LOCK_CHANNEL = new BroadcastChannel('credential-vault-lock');
 
-// BroadcastChannel for vault lock events
-export const VAULT_LOCK_CHANNEL = new BroadcastChannel('credential-vault-lock');
-
 export class CredentialVault {
   private memoryKey: CryptoKey | null = null
   private seeds: SeedPair | null = null
   private timeoutId: ReturnType<typeof setTimeout> | null = null
   private inactivityTimeoutMs: number
   private storage: VaultStorage
-
-  private memoryKey: CryptoKey | null = null
-  private seeds: SeedPair | null = null
-  private timeoutId: ReturnType<typeof setTimeout> | null = null
-  private inactivityTimeoutMs: number
 
   // Cross-tab change detection and active work recovery state
   private currentEnvelopeRaw: string | null = null
@@ -411,8 +403,17 @@ export class CredentialVault {
   private unsubscribeStorage: (() => void) | null = null
   private listeners: Set<VaultEventListener> = new Set()
 
-  constructor(inactivityTimeoutMs = DEFAULT_TIMEOUT_MS) {
-    this.inactivityTimeoutMs = inactivityTimeoutMs;
+  constructor(
+    inactivityTimeoutMsOrOptions?: number | CredentialVaultOptions,
+    storage?: VaultStorage
+  ) {
+    if (typeof inactivityTimeoutMsOrOptions === 'object' && inactivityTimeoutMsOrOptions !== null) {
+      this.inactivityTimeoutMs = inactivityTimeoutMsOrOptions.inactivityTimeoutMs ?? DEFAULT_TIMEOUT_MS
+      this.storage = inactivityTimeoutMsOrOptions.storage ?? this.getDefaultStorage()
+    } else {
+      this.inactivityTimeoutMs = inactivityTimeoutMsOrOptions ?? DEFAULT_TIMEOUT_MS
+      this.storage = storage ?? this.getDefaultStorage()
+    }
     // Listen for lock broadcasts from other tabs
     VAULT_LOCK_CHANNEL.addEventListener('message', (e) => {
       if (e.data === 'lock') {
@@ -426,10 +427,18 @@ export class CredentialVault {
         this.clearTimeout();
       }
     });
-    this.inactivityTimeoutMs = inactivityTimeoutMs;
-  }
-    this.inactivityTimeoutMs = inactivityTimeoutMs
     this.initStorageListener()
+  }
+
+  private getDefaultStorage(): VaultStorage {
+    if (typeof window !== 'undefined' && window.localStorage) {
+      return window.localStorage
+    }
+    return createIsolatedStateContainer()
+  }
+
+  getStorage(): VaultStorage {
+    return this.storage
   }
 
   isLocked(): boolean {
@@ -565,29 +574,9 @@ export class CredentialVault {
   async setup(password: string, seeds: SeedPair): Promise<void> {
     const { key, serialized } = await encryptEnvelopeV2(password, seeds)
 
-    const iv = crypto.getRandomValues(new Uint8Array(12))
-    const enc = new TextEncoder()
-    const pt = enc.encode(JSON.stringify(seeds))
-
-    const ct = await crypto.subtle.encrypt(
-      {
-        name: 'AES-GCM',
-        iv: iv as unknown as ArrayBuffer,
-      },
-      key,
-      pt
-    )
-
-    const envelope: VaultEnvelope = {
-      v: VAULT_VERSION,
-      salt: bufToHex(salt as unknown as ArrayBuffer),
-      iv: bufToHex(iv as unknown as ArrayBuffer),
-      ct: bufToHex(ct),
-    }
-
-    const envelopeJson = JSON.stringify(envelope)
-    window.localStorage.setItem(VAULT_STORAGE_KEY, envelopeJson)
-    this.currentEnvelopeRaw = envelopeJson
+    this.storage.setItem(VAULT_STORAGE_KEY, serialized)
+    this.storage.removeItem(VAULT_BACKUP_STORAGE_KEY)
+    this.currentEnvelopeRaw = serialized
     this.clearPreservedWork()
     this.memoryKey = key
     this.seeds = { credentialSeed: seeds.credentialSeed, nullifierSeed: seeds.nullifierSeed }
@@ -658,39 +647,16 @@ export class CredentialVault {
     const stored = this.storage.getItem(VAULT_STORAGE_KEY)
     if (!stored) throw new Error('Vault is empty')
 
-    let parsed: unknown
-    try {
-      parsed = JSON.parse(stored)
-    } catch {
-      throw new Error('Vault corrupted: unable to parse envelope')
-    }
+    const envelope = parseEnvelope(stored)
 
-    const envelope = validateVaultEnvelope(parsed)
-
-    const salt = hexToBuf(envelope.salt)
-    const iv = hexToBuf(envelope.iv)
-    const ct = hexToBuf(envelope.ct)
-
-    try {
-      const key = await deriveKey(password, salt as unknown as ArrayBuffer)
-      const pt = await crypto.subtle.decrypt(
-        {
-          name: 'AES-GCM',
-          iv: iv as unknown as ArrayBuffer,
-        },
-        key,
-        ct as unknown as ArrayBuffer
-      )
-
-      const dec = new TextDecoder()
-      const seedsRaw = JSON.parse(dec.decode(pt))
-      
-      this.currentEnvelopeRaw = stored
-      this.clearPreservedWork()
-      this.memoryKey = key
-      this.seeds = {
-        credentialSeed: seedsRaw.credentialSeed,
-        nullifierSeed: seedsRaw.nullifierSeed,
+    if (envelope.v < VAULT_VERSION) {
+      try {
+        await this.migrate(password)
+      } catch (err) {
+        if (err instanceof VaultDecryptionError) {
+          return false
+        }
+        throw err
       }
     }
 
@@ -700,6 +666,8 @@ export class CredentialVault {
 
     try {
       const decrypted = await decryptEnvelopeIsolated(currentEnvelope, password)
+      this.currentEnvelopeRaw = currentRaw
+      this.clearPreservedWork()
       this.memoryKey = decrypted.key
       this.seeds = decrypted.seeds
       this.resetTimeout()
@@ -749,28 +717,10 @@ export class CredentialVault {
   lock(): void {
     // Broadcast lock event to other tabs
     try {
-      VAULT_LOCK_CHANNEL.postMessage('lock');
-    } catch (e) {
+      VAULT_LOCK_CHANNEL.postMessage('lock')
+    } catch {
       // ignore if broadcast fails
     }
-    this.memoryKey = null;
-    // Zero out references
-    if (this.seeds) {
-      this.seeds.credentialSeed = '';
-      this.seeds.nullifierSeed = '';
-    }
-    this.seeds = null;
-    this.clearTimeout();
-  }
-    this.memoryKey = null
-    // Zero out references
-    if (this.seeds) {
-      this.seeds.credentialSeed = '';
-      this.seeds.nullifierSeed = '';
-    }
-    this.seeds = null;
-    this.clearTimeout();
-  }
     this.memoryKey = null
     zeroSeeds(this.seeds)
     this.seeds = null

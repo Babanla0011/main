@@ -970,48 +970,6 @@ export async function correctProof(
   }
 }
 
-export async function getVerifierState(
-  contractId: string,
-  sourceAddress?: string,
-): Promise<ChainVerifierState | null> {
-  const source = sourceAddress || READONLY_SOURCE
-  if (!source) {
-    throw new Error('Set VITE_STELLAR_READONLY_SOURCE or connect a wallet for on-chain verification.')
-  }
-
-  const server = new rpc.Server(RPC_URL)
-  const account = await server.getAccount(source)
-  const contract = new Contract(contractId)
-  const transaction = new TransactionBuilder(account, {
-    fee: BASE_FEE,
-    networkPassphrase: NETWORK_PASSPHRASE,
-  })
-    .addOperation(contract.call('get_verifier_state' satisfies RegistryMethod))
-    .setTimeout(30)
-    .build()
-
-  const simulation = await server.simulateTransaction(transaction)
-  if (rpc.Api.isSimulationError(simulation)) {
-    throw new Error(simulation.error)
-  }
-  if (!rpc.Api.isSimulationSuccess(simulation) && !rpc.Api.isSimulationRestore(simulation)) {
-    return null
-  }
-
-  const native = simulation.result?.retval ? scValToNative(simulation.result.retval) : null
-  if (!native) return null
-
-  return {
-    activeVerifier: native.active_verifier ? String(native.active_verifier) : null,
-    pendingVerifier: native.pending_verifier ? String(native.pending_verifier) : null,
-    previousVerifier: native.previous_verifier ? String(native.previous_verifier) : null,
-    activationLedger: String(native.activation_ledger),
-    overlapWindow: String(native.overlap_window),
-    rollbackWindow: String(native.rollback_window),
-    rollbackWindowEnd: String(native.rollback_window_end),
-  }
-}
-
 /**
  * Check whether a delegation from `grantor` to `delegate` is currently active
  * for the requested `scope` bitmask.

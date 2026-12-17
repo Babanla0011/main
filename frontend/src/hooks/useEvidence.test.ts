@@ -384,7 +384,6 @@ describe('useEvidence hashing progress', () => {
       expect(result.current.file).toBeNull()
     })
   })
-})
 
   it('clears stale proof and download URL immediately on file replacement and sets a privacy-safe notice', async () => {
     const revokeObjectURL = vi.fn()

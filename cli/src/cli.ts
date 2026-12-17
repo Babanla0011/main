@@ -8,7 +8,7 @@ import process from 'node:process'
 import { fileURLToPath } from 'node:url'
 import { StrKey } from '@stellar/stellar-sdk'
 import { asHex32 } from './hashing.js'
-import { createProofManifest, parseManifest, serializeManifest } from './manifest.js'
+import { createProofManifest, parseManifest, serializeManifest, MAX_MANIFEST_BYTES } from './manifest.js'
 import { validateMetadata, fileHash, canonicalMetadataHash, type HarpocratesMetadata } from './metadata.js'
 import {
   lookupByVideoHash,
@@ -31,7 +31,7 @@ import {
   serializeC2paExport,
   type C2paExport,
 } from './c2pa.js'
-import { verifyLineageTree, formatLineageTree } from './verify-lineage.js'
+import { verifyLineageTree, formatLineageTree, type LineageTreeResult } from './verify-lineage.js'
 import { parseOfflineBundle, verifyOfflineBundle, formatOfflineBundleReport } from './verify-bundle.js'
 import { runCompareTrustPolicy } from './compare-trust-policy.js'
 import {

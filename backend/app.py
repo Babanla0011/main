@@ -188,7 +188,13 @@ from tracing import (
 )
 from readiness import ReadinessManager
 from verifier_cache import VerifierCache
-from admission import AdmissionController, require_capacity, _get_client_identity
+from admission import (
+    AdmissionController,
+    AdmissionRejectedError,
+    _get_client_identity,
+    admit_verified_work,
+    require_capacity,
+)
 from webhook import WebhookWorker, queue_webhook_deliveries
 from quarantine import QuarantineError, isolate_upload, sniff_media_type_stream, sniff_media_type_path
 try:
@@ -1128,11 +1134,9 @@ def create_app() -> Flask:
             return jsonify({"error": "chunk exceeds size limit"}), 413
         return jsonify({
             "ok": True,
-            "chunkIndex": progress.index,
-            "bytes": progress.bytes_written,
-            "sha256": progress.sha256,
-            "totalBytes": total_bytes,
-            "encrypted": True,
+            "chunkIndex": chunk_index,
+            "bytes": streaming_chunk.bytes_written,
+            "sha256": streaming_chunk.computed_hash,
         })
 
     @app.post("/api/stego/upload-session/<session_id>/cancel")
@@ -1213,36 +1217,24 @@ def create_app() -> Flask:
 
         # Sniff assembled file before handing it to ffmpeg.
         try:
-            with session.writer():
-                source_hash, _written = hash_paths_concat(
-                    chunk_files,
-                    combined_path,
-                    chunk_size=getattr(config, "upload_chunk_bytes", None),
-                    max_size=getattr(config, "upload_max_bytes", config.max_video_bytes),
-                    cancellation=session,
-                )
-        except UploadCancelledError as exc:
-            return jsonify({"error": str(exc), "code": exc.code}), exc.status_code
-
-            # Sniff assembled file before handing it to ffmpeg.
-            try:
-                sniff_media_type_path(combined_path)
-            except QuarantineError as exc:
-                return error_response(
-                    code=UNSUPPORTED_MEDIA_TYPE,
-                    message=str(exc),
-                    status=400,
-                )
-
-            retention_class = request.headers.get("X-Harpocrates-Retention-Class") or metadata.get("retentionClass", "default")
-            if retention_class not in config.retention_classes:
-                return jsonify({"error": f"invalid retention class: {retention_class}"}), 400
-
-            admission_identity = (
-                f"owner:{session.owner}" if session.owner else _get_client_identity()
+            sniff_media_type_path(combined_path)
+        except QuarantineError as exc:
+            return error_response(
+                code=UNSUPPORTED_MEDIA_TYPE,
+                message=str(exc),
+                status=400,
             )
-            endpoint = request.url_rule.rule if request.url_rule else request.path
-            try:
+
+        retention_class = request.headers.get("X-Harpocrates-Retention-Class") or metadata.get("retentionClass", "default")
+        if retention_class not in config.retention_classes:
+            return jsonify({"error": f"invalid retention class: {retention_class}"}), 400
+
+        admission_identity = (
+            f"owner:{session.owner}" if session.owner else _get_client_identity()
+        )
+        endpoint = request.url_rule.rule if request.url_rule else request.path
+        try:
+            with tempfile.TemporaryDirectory(prefix="harpocrates-") as tmp_dir:
                 with admit_verified_work(
                     admission_controller,
                     admission_identity,
@@ -1253,14 +1245,14 @@ def create_app() -> Flask:
                     output_bytes = output_path.read_bytes()
                     embedded_hash = sha256_file(output_path)
                     metadata_hash = canonical_metadata_hash(metadata)
-            except AdmissionRejectedError as exc:
-                response = jsonify({
-                    "error": "service overloaded",
-                    "reason": exc.reason,
-                })
-                response.status_code = exc.status_code
-                response.headers["Retry-After"] = str(exc.retry_after)
-                return response
+        except AdmissionRejectedError as exc:
+            response = jsonify({
+                "error": "service overloaded",
+                "reason": exc.reason,
+            })
+            response.status_code = exc.status_code
+            response.headers["Retry-After"] = str(exc.retry_after)
+            return response
 
         retention_days = config.retention_classes[retention_class]
         expires_at = None
@@ -2173,7 +2165,7 @@ def create_app() -> Flask:
                 status=500,
             )
 
-        return jsonify({"job_id": job_id, "status": "pending"}), 202
+        return jsonify({"ok": True, "proof": proof})
 
     @app.get("/api/jobs/<int:job_id>")
     def get_job_status(job_id: int):
