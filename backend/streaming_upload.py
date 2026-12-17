@@ -725,6 +725,27 @@ class ResumableUploadSessionStore:
             "expectedSize": session.expected_size,
         }
 
+    def bind_declared_size(
+        self,
+        session_id: str,
+        declared_size: int,
+        *,
+        session_token: str | None = None,
+        owner: str | None = None,
+    ) -> int:
+        """Bind a client-declared total size to the session on first use; return the bound size."""
+        session = self.authenticate_session(session_id, session_token=session_token, owner=owner)
+        if session.expected_size is None:
+            if declared_size < 0:
+                raise UploadSessionError("declared size must be non-negative", code="INVALID_EXPECTED_SIZE", status_code=400)
+            session.expected_size = int(declared_size)
+            self._save_manifest(session)
+        return session.expected_size
+
+    def declared_size(self, session_id: str) -> int | None:
+        """Return the session's bound expected size (call only after authenticating)."""
+        return self._load_manifest(session_id).expected_size
+
     def write_chunk(
         self,
         session_id: str,

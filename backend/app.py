@@ -1129,6 +1129,30 @@ def create_app() -> Flask:
 
         session_token, owner = _extract_upload_session_auth()
         chunk_sha256 = (request.headers.get("X-Chunk-Sha256") or "").strip() or None
+        # Declared size (X-Declared-Size) binds to the session's expected size on
+        # first use; a later chunk declaring a different size is rejected.
+        declared_size_header = request.headers.get("X-Declared-Size")
+        if declared_size_header is not None:
+            try:
+                declared_size = int(declared_size_header)
+            except ValueError:
+                return jsonify({"error": "X-Declared-Size must be an integer"}), 400
+            if declared_size < 0:
+                return jsonify({"error": "X-Declared-Size must be non-negative"}), 400
+            try:
+                bound = upload_session_store.bind_declared_size(
+                    session_id, declared_size, session_token=session_token, owner=owner
+                )
+            except SessionNotFoundError:
+                return jsonify({"error": "session not found"}), 404
+            except UploadSessionError as exc:
+                return error_response(code=exc.code, message=str(exc), status=exc.status_code)
+            if bound != declared_size:
+                return jsonify({
+                    "error": "declared size mismatch",
+                    "expected": bound,
+                    "received": declared_size,
+                }), 400
         try:
             progress, total_bytes = upload_session_store.write_chunk(
                 session_id,
@@ -1144,6 +1168,15 @@ def create_app() -> Flask:
             return jsonify({"error": "session not found"}), 404
         except UploadSessionError as exc:
             return error_response(code=exc.code, message=str(exc), status=exc.status_code)
+
+
+        declared = upload_session_store.declared_size(session_id)
+        if declared is not None and total_bytes > declared:
+            return jsonify({
+                "error": "total uploaded bytes exceeds declared size",
+                "declared": declared,
+                "uploaded": total_bytes,
+            }), 400
 
         return jsonify({
             "ok": True,
@@ -1175,6 +1208,14 @@ def create_app() -> Flask:
             return jsonify({"error": "session not found"}), 404
         except UploadSessionError as exc:
             return error_response(code=exc.code, message=str(exc), status=exc.status_code)
+
+        # Validate declared size consistency at commit time.
+        if session.expected_size is not None and session.total_bytes != session.expected_size:
+            return jsonify({
+                "error": "total uploaded bytes does not match declared size",
+                "declared": session.expected_size,
+                "uploaded": session.total_bytes,
+            }), 400
 
         metadata_raw = request.form.get("metadata")
         if metadata_raw is None:
