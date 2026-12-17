@@ -11,6 +11,7 @@ SUPPORTED_OPERATIONS = {"crop", "transcode", "blur", "redact", "compose"}
 MAX_LINEAGE_DEPTH = 4
 MAX_LINEAGE_FANOUT = 4
 MAX_LINEAGE_PAYLOAD_BYTES = 4096
+MAX_LINEAGE_REPORT_ENTRIES = 50
 
 LINEAGE_BUNDLE_VERSION = 1
 LINEAGE_COMPARISON_REPORT_VERSION = 1
@@ -1096,3 +1097,116 @@ def compare_lineage_graphs(
         equivalent_provenance=draft.equivalent_provenance,
         report_digest=digest,
     )
+
+
+def _normalize_optional_binding(value: Any, field_name: str) -> str | None:
+    if value is None:
+        return None
+    if not isinstance(value, str) or not value.strip():
+        raise LineageValidationError(f"{field_name} must be a non-empty string")
+    return value.strip()
+
+
+def _extract_binding(record: dict[str, Any]) -> tuple[str | None, str | None]:
+    """Extract (network, contract_id) from a lineage record or manifest."""
+    if not isinstance(record, dict):
+        return None, None
+    manifest = record.get("manifest") if isinstance(record.get("manifest"), dict) else {}
+    raw_network = record.get("network") if "network" in record else manifest.get("network")
+    raw_contract = (
+        record.get("contractId")
+        if "contractId" in record
+        else record.get("contract_id")
+        if "contract_id" in record
+        else manifest.get("contractId")
+        if "contractId" in manifest
+        else manifest.get("contract_id")
+    )
+    network = raw_network.strip() if isinstance(raw_network, str) and raw_network.strip() else None
+    contract_id = raw_contract.strip() if isinstance(raw_contract, str) and raw_contract.strip() else None
+    return network, contract_id
+
+
+def _validate_edge_binding(
+    *,
+    parent_id: str,
+    parent_record: dict[str, Any],
+    child_network: str | None,
+    child_contract_id: str | None,
+) -> None:
+    """Validate that parent and child endpoints share compatible network and contract bindings."""
+    parent_network, parent_contract_id = _extract_binding(parent_record)
+
+    if child_network is not None and parent_network is not None and parent_network != child_network:
+        raise LineageValidationError(
+            f"lineage network mismatch: parent {parent_id} is bound to {parent_network!r}, expected {child_network!r}"
+        )
+
+    if child_contract_id is not None and parent_contract_id is not None and parent_contract_id != child_contract_id:
+        raise LineageValidationError(
+            f"lineage contract binding mismatch: parent {parent_id} is bound to {parent_contract_id!r}, expected {child_contract_id!r}"
+        )
+
+
+def validate_lineage_edges_report(
+    parent_proof_ids: list[str],
+    *,
+    get_lineage_fn: Any,
+    network: str | None = None,
+    contract_id: str | None = None,
+    max_entries: int = MAX_LINEAGE_REPORT_ENTRIES,
+) -> dict[str, Any]:
+    """Evaluate lineage edges and return a bounded report preserving valid unrelated branches.
+
+    Args:
+        parent_proof_ids: Candidate parent proof IDs to evaluate.
+        get_lineage_fn: Callable returning the lineage record for a proof ID (or None).
+        network: Child endpoint network identifier/passphrase.
+        contract_id: Child endpoint Soroban contract ID.
+        max_entries: Maximum number of entries to include per list in the report.
+
+    Returns:
+        A dict with ``valid_branches``, ``rejected_edges``, ``total_evaluated``,
+        and ``truncated`` indicating whether the report was bounded.
+    """
+    norm_network = _normalize_optional_binding(network, "network")
+    norm_contract_id = _normalize_optional_binding(contract_id, "contractId")
+    limit = max(1, min(max_entries, MAX_LINEAGE_REPORT_ENTRIES))
+
+    valid_branches: list[str] = []
+    rejected_edges: list[dict[str, str]] = []
+    truncated = False
+
+    for parent_id in parent_proof_ids:
+        parent_record = get_lineage_fn(parent_id) if get_lineage_fn else None
+        if not parent_record:
+            if len(valid_branches) < limit:
+                valid_branches.append(parent_id)
+            else:
+                truncated = True
+            continue
+
+        try:
+            _validate_edge_binding(
+                parent_id=parent_id,
+                parent_record=parent_record,
+                child_network=norm_network,
+                child_contract_id=norm_contract_id,
+            )
+        except LineageValidationError as exc:
+            if len(rejected_edges) < limit:
+                rejected_edges.append({"parentProofId": parent_id, "reason": str(exc)})
+            else:
+                truncated = True
+        else:
+            if len(valid_branches) < limit:
+                valid_branches.append(parent_id)
+            else:
+                truncated = True
+
+    return {
+        "valid_branches": valid_branches,
+        "rejected_edges": rejected_edges,
+        "total_evaluated": len(parent_proof_ids),
+        "truncated": truncated,
+    }
