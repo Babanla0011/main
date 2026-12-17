@@ -125,6 +125,14 @@ def _extensions(value: object) -> dict[str, object]:
         return {}
     if not isinstance(value, Mapping):
         raise ValueError("extensions must be a mapping or null")
+    # Also honour a "critical" list naming extensions the verifier MUST understand.
+    critical = value.get("critical")
+    if critical is not None:
+        if not isinstance(critical, list) or not all(isinstance(n, str) for n in critical):
+            raise ValueError("extensions.critical must be a list of extension names")
+        for name in critical:
+            if name not in SUPPORTED_CRITICAL_EXTENSIONS:
+                raise ValueError(f"unsupported critical extension: {name}")
     preserved: dict[str, object] = {}
     for key, item in value.items():
         if not isinstance(key, str) or not key.strip():

@@ -191,7 +191,7 @@ class C2paUnknownAssertion:
     """An assertion whose label or content is not recognised by this version."""
 
     label: str
-    data: Any
+    data: Any = field(repr=False)  # may hold ingredient locations/identities (#1100)
     unsupported_semantics: bool = True
 
 @dataclass(frozen=True)
