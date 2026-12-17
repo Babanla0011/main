@@ -174,6 +174,8 @@ fn canonical_name(err: RegistryError) -> &'static str {
         RegistryError::SealAlreadyFinalized => "SealAlreadyFinalized",
         RegistryError::IntentDigestMismatch => "IntentDigestMismatch",
         RegistryError::MissingIntentDigest => "MissingIntentDigest",
+        RegistryError::InvalidRoleInvitationExpiry => "InvalidRoleInvitationExpiry",
+        RegistryError::RoleInvitationExpired => "RoleInvitationExpired",
     }
 }
 
@@ -295,6 +297,8 @@ const ALL_VARIANTS: &[RegistryError] = &[
     RegistryError::SealAlreadyFinalized,
     RegistryError::IntentDigestMismatch,
     RegistryError::MissingIntentDigest,
+    RegistryError::InvalidRoleInvitationExpiry,
+    RegistryError::RoleInvitationExpired,
 ];
 
 #[cfg(test)]

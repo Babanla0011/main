@@ -164,6 +164,8 @@ call can succeed.
 | 112 | `SealAlreadyFinalized` | conflict | no | The threshold seal for this proof has already been finalized. |
 | 113 | `IntentDigestMismatch` | state | no | The stored role-change intent digest does not match the proposal parameters. |
 | 114 | `MissingIntentDigest` | state | no | The proposal has no stored intent digest, so execution is refused (fail-closed). |
+| 115 | `InvalidRoleInvitationExpiry` | malformed | no | The role invitation expiry duration is zero, above `MAX_ROLE_INVITATION_TTL_SECS`, or overflowed. |
+| 116 | `RoleInvitationExpired` | expired | no | The pending role invitation has expired and can no longer be accepted. |
 
 ## Privacy Rules
 
