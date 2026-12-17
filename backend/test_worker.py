@@ -26,9 +26,7 @@ class FakeStorage:
 
     def get_job_output_path(self, job_id, name):
         path = self.job_dir(job_id) / name
-        path.parent.mkdir(
-            parents=True, exist_ok=True
-        )
+        path.parent.mkdir(parents=True, exist_ok=True)
         return str(path)
 
 
@@ -37,12 +35,9 @@ def storage(tmp_path):
     return FakeStorage(tmp_path)
 
 
-def _write_input(storage, job_id, name, content):
-    path = storage.get_job_input_path(job_id, name)
-    path = Path(path)
-    path.parent.mkdir(
-        parents=True, exist_ok=True
-    )
+def _write_text(storage, job_id, name, content):
+    path = Path(storage.get_job_input_path(job_id, name))
+    path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(content)
     return str(path)
 
@@ -52,9 +47,7 @@ _write_text = _write_input
 
 def _write_bytes(storage, job_id, name, content):
     path = Path(storage.get_job_input_path(job_id, name))
-    path.parent.mkdir(
-        parents=True, exist_ok=True
-    )
+    path.parent.mkdir(parents=True, exist_ok=True)
     path.write_bytes(content)
     return str(path)
 
