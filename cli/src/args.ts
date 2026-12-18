@@ -13,6 +13,7 @@ export type Command =
   | 'verify-bundle'
   | 'register'
   | 'version'
+  | 'compare-trust-policy'
   | 'help'
 
 export interface ParsedArgs {
@@ -164,6 +165,15 @@ const COMMAND_OPTIONS: Record<Exclude<Command, 'help'>, OptionSet> = {
     debug: toggle,
   },
   version: {},
+  'compare-trust-policy': {
+    'policy-a': text,
+    policyA: text,
+    'policy-b': text,
+    policyB: text,
+    bundle: alias('b'),
+    output: alias('o'),
+    debug: toggle,
+  },
 }
 
 // Environment variable defaults for flags that are otherwise required on every call.
@@ -206,6 +216,10 @@ const ENV_DEFAULTS: Partial<Record<Exclude<Command, 'help'>, { keys: string[]; e
     env: '',
   },
   version: {
+    keys: [],
+    env: '',
+  },
+  'compare-trust-policy': {
     keys: [],
     env: '',
   },
