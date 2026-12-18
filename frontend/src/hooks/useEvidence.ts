@@ -168,6 +168,8 @@ export function useEvidence(): UseEvidenceReturn {
   const stageRef = useRef<Stage>('idle')
   const proofRef = useRef<ProofPackage | null>(null)
   const selectedTierRef = useRef<IdentityTier>('silent')
+  // Tracks last announced hashing percentage to avoid duplicate live-region messages.
+  const lastAnnouncedPercentageRef = useRef<number>(-1)
   const proveAbortRef = useRef<AbortController | null>(null)
   const evidenceFlowAbortRef = useRef<AbortController | null>(null)
   const cachedFileHashRef = useRef<{
@@ -341,14 +343,18 @@ export function useEvidence(): UseEvidenceReturn {
       if (isCacheHit) {
         sourceHash = cached.digest
       } else {
+        lastAnnouncedPercentageRef.current = -1
         sourceHash = await hashFileInWorker(
           nextFile,
           (progress) => {
             if (!isCurrentFlow()) return
             setHashProgress(progress)
-            setMessage(
-              `Hashing video locally in the browser: ${progress.percentage}% (${progress.processedBytes.toLocaleString()} / ${progress.totalBytes.toLocaleString()} bytes).`,
-            )
+            if (progress.percentage !== lastAnnouncedPercentageRef.current) {
+              setMessage(
+                `Hashing video locally in the browser: ${progress.percentage}% (${progress.processedBytes.toLocaleString()} / ${progress.totalBytes.toLocaleString()} bytes).`,
+              )
+              lastAnnouncedPercentageRef.current = progress.percentage;
+            }
           },
           controller.signal,
         )
