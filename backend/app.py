@@ -201,6 +201,7 @@ from streaming_upload import (
     SessionNotFoundError,
     StreamingFileStorage,
     UploadSessionError,
+    UploadState,
     create_streaming_file_storage,
     hash_paths_concat,
     resolve_temp_dir,
@@ -1130,6 +1131,7 @@ def create_app() -> Flask:
 
     @app.put("/api/stego/upload-session/<session_id>/chunk/<int:chunk_index>")
     @limiter.limit(config.ratelimit_upload_chunk)
+    @require_capacity(admission_controller)
     def upload_chunk(session_id: str, chunk_index: int):
         chunk = request.files.get("chunk")
         if chunk is None:
@@ -1171,6 +1173,7 @@ def create_app() -> Flask:
                 session_token=session_token,
                 owner=owner,
                 chunk_sha256=chunk_sha256,
+                admission_ticket_id=getattr(getattr(g, "admission_ticket", None), "id", None),
             )
         except RequestEntityTooLarge:
             return jsonify({"error": "chunk exceeds size limit"}), 413
@@ -1196,6 +1199,21 @@ def create_app() -> Flask:
             "totalBytes": total_bytes,
             "encrypted": True,
         })
+
+    @app.post("/api/stego/upload-session/<session_id>/cancel")
+    @limiter.limit(config.ratelimit_upload_session)
+    def cancel_upload_session(session_id: str):
+        session_token, owner = _extract_upload_session_auth()
+        try:
+            upload_session_store.cancel_session(
+                session_id,
+                session_token=session_token,
+                owner=owner,
+                admission_controller=admission_controller,
+            )
+        except UploadSessionError as exc:
+            return error_response(code=exc.code, message=str(exc), status=exc.status_code)
+        return jsonify({"ok": True, "sessionId": session_id, "state": UploadState.CANCELLED.value})
 
     @app.post("/api/stego/upload-session/<session_id>/commit")
     @limiter.limit(config.ratelimit_upload_session)
@@ -1288,12 +1306,18 @@ def create_app() -> Flask:
                     admission_controller,
                     admission_identity,
                     endpoint=endpoint,
-                ):
+                ) as admission_ticket, upload_session_store.cancellation_handle(
+                    session_id
+                ).writer(admission_ticket.id) as cancellation:
                     output_path = Path(tmp_dir) / "embedded.mp4"
                     embed_metadata(combined_path, output_path, metadata)
                     output_bytes = output_path.read_bytes()
                     embedded_hash = sha256_file(output_path)
                     metadata_hash = canonical_metadata_hash(metadata)
+                    # A cancel that landed mid-embed discards the result.
+                    cancellation.check_cancelled()
+            except UploadSessionError as exc:
+                return error_response(code=exc.code, message=str(exc), status=exc.status_code)
             except AdmissionRejectedError as exc:
                 response = jsonify({
                     "error": "service overloaded",

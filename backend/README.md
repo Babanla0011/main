@@ -130,6 +130,24 @@ that cursor. Replayed projections are idempotent on `(tx_hash, event_index)`,
 so rows committed before a failed page retry are treated as duplicates. No
 additional configuration or database migration is required.
 
+## Upload Session Cancellation
+
+Upload sessions created by `POST /api/stego/upload-session` can be cancelled with
+`POST /api/stego/upload-session/<session_id>/cancel`. The endpoint uses the same
+session token / `X-Upload-Owner` authentication and rate limit as the other
+upload-session endpoints. Cancellation is accepted while the session is open,
+receiving chunks, or committing; a session that is already cancelled or finished
+returns `409 UPLOAD_NOT_CANCELLABLE` (or `404` once its files are gone).
+
+Admission tickets held by in-flight chunk or commit requests move to the
+`cancelling` state; each is released exactly once when its request returns.
+Cancellation removes the session's encrypted chunks only after all active
+writers stop, so a concurrent chunk never loses bytes mid-write. Further chunk
+or commit work on the cancelled session returns `409 UPLOAD_CANCELLED`.
+
+No additional environment variables are required; cancellation reuses the
+existing admission and upload settings.
+
 ## Upload and Verification Load Test
 
 With FFmpeg installed and a local testing backend running, execute a bounded

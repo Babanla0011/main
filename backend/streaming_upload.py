@@ -23,8 +23,10 @@ import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import threading
+from contextlib import contextmanager
+from enum import Enum
 from pathlib import Path
-from typing import Any, BinaryIO, Callable, Dict, Iterable, Mapping, Optional, Tuple, Union
+from typing import Any, BinaryIO, Callable, Dict, Iterable, Iterator, Mapping, Optional, Tuple, Union
 
 from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
@@ -214,6 +216,151 @@ def resolve_temp_dir(explicit: str | Path | None = None) -> Optional[str]:
     return None
 
 
+class UploadState(str, Enum):
+    QUEUED = "queued"
+    RECEIVING = "receiving"
+    COMMITTING = "committing"
+    CANCELLED = "cancelled"
+    COMPLETED = "completed"
+    FAILED = "failed"
+
+
+@dataclass
+class UploadCancellation:
+    """In-memory cancellation state for one upload session.
+
+    Tracks active writers so temp files are only removed once the last writer
+    stops, and the admission tickets of in-flight requests so cancelling can
+    flag them. Capacity itself is always released by the request that holds
+    the ticket, which keeps release exactly-once.
+    """
+
+    id: str
+    session_dir: Path
+    state: UploadState = UploadState.QUEUED
+    cancel_event: threading.Event = field(default_factory=threading.Event)
+    admission_ticket_ids: set = field(default_factory=set)
+    cleanup_done: bool = False
+    _active_writers: int = field(default=0, repr=False)
+    _lock: threading.RLock = field(default_factory=threading.RLock, repr=False)
+
+    @property
+    def active_writers(self) -> int:
+        with self._lock:
+            return self._active_writers
+
+    def mark_receiving(self) -> None:
+        with self._lock:
+            if self.state is UploadState.QUEUED:
+                self.state = UploadState.RECEIVING
+
+    def mark_committing(self) -> None:
+        with self._lock:
+            if self.state in (UploadState.QUEUED, UploadState.RECEIVING):
+                self.state = UploadState.COMMITTING
+
+    def complete(self) -> None:
+        with self._lock:
+            if self.state is not UploadState.CANCELLED:
+                self.state = UploadState.COMPLETED
+
+    def fail(self) -> None:
+        with self._lock:
+            if self.state is not UploadState.CANCELLED:
+                self.state = UploadState.FAILED
+
+    @contextmanager
+    def writer(self, admission_ticket_id: Optional[str] = None) -> Iterator["UploadCancellation"]:
+        with self._lock:
+            self.check_cancelled()
+            self._active_writers += 1
+            if admission_ticket_id is not None:
+                self.admission_ticket_ids.add(admission_ticket_id)
+            self.mark_receiving()
+        try:
+            yield self
+        finally:
+            cleanup = False
+            with self._lock:
+                self._active_writers -= 1
+                self.admission_ticket_ids.discard(admission_ticket_id)
+                if self._active_writers == 0 and self.state is UploadState.CANCELLED:
+                    cleanup = True
+            if cleanup:
+                self._cleanup()
+
+    def cancel(self) -> bool:
+        with self._lock:
+            if self.state not in (
+                UploadState.QUEUED,
+                UploadState.RECEIVING,
+                UploadState.COMMITTING,
+            ):
+                return False
+            self.state = UploadState.CANCELLED
+            self.cancel_event.set()
+            cleanup = self._active_writers == 0
+        if cleanup:
+            self._cleanup()
+        return True
+
+    def check_cancelled(self) -> None:
+        if self.cancel_event.is_set() or self.state is UploadState.CANCELLED:
+            raise UploadCancelledError()
+
+    def _cleanup(self) -> None:
+        with self._lock:
+            if self.cleanup_done:
+                return
+            self.cleanup_done = True
+        shutil.rmtree(self.session_dir, ignore_errors=True)
+
+
+class UploadSessionRegistry:
+    """Session-id -> UploadCancellation map; owned by ResumableUploadSessionStore."""
+
+    def __init__(self) -> None:
+        self._sessions: dict[str, UploadCancellation] = {}
+        self._lock = threading.Lock()
+
+    def create(self, session_id: str, session_dir: Union[str, Path]) -> UploadCancellation:
+        session = UploadCancellation(id=session_id, session_dir=Path(session_dir))
+        with self._lock:
+            self._sessions[session_id] = session
+        return session
+
+    def get_or_create(self, session_id: str, session_dir: Union[str, Path]) -> UploadCancellation:
+        # Sessions persisted before a restart have no in-memory handle yet.
+        with self._lock:
+            session = self._sessions.get(session_id)
+            if session is None:
+                session = UploadCancellation(id=session_id, session_dir=Path(session_dir))
+                self._sessions[session_id] = session
+            return session
+
+    def get(self, session_id: str) -> Optional[UploadCancellation]:
+        with self._lock:
+            return self._sessions.get(session_id)
+
+    def cancel(self, session_id: str, admission_controller=None) -> Optional[bool]:
+        session = self.get(session_id)
+        if session is None:
+            return None
+        with session._lock:
+            ticket_ids = list(session.admission_ticket_ids)
+        cancelled = session.cancel()
+        if cancelled and admission_controller is not None:
+            # Only flag the tickets: the request holding each ticket releases it
+            # in its own finally block, so capacity is freed exactly once.
+            for ticket_id in ticket_ids:
+                admission_controller.cancel(ticket_id)
+        return cancelled
+
+    def remove(self, session_id: str) -> None:
+        with self._lock:
+            self._sessions.pop(session_id, None)
+
+
 def hash_stream_to_path(
     source: BinaryIO,
     destination: Union[str, Path],
@@ -224,6 +371,7 @@ def hash_stream_to_path(
     expected_size: int | None = None,
     progress: Optional[UploadHashingProgress] = None,
     progress_callback: Optional[Callable[[Dict[str, Any]], None]] = None,
+    cancellation: UploadCancellation | None = None,
 ) -> Tuple[str, int]:
     """Copy *source* to *destination* in bounded chunks while hashing SHA-256.
 
@@ -253,6 +401,8 @@ def hash_stream_to_path(
         tmp_path = Path(tmp_name)
         with os.fdopen(fd, "wb") as tmp_file:
             while True:
+                if cancellation is not None:
+                    cancellation.check_cancelled()
                 try:
                     chunk = source.read(bounded)
                 except _DISCONNECT_EXCEPTIONS as exc:
@@ -312,6 +462,7 @@ def hash_paths_concat(
     max_size: int | None = None,
     progress: Optional[UploadHashingProgress] = None,
     progress_callback: Optional[Callable[[Dict[str, Any]], None]] = None,
+    cancellation: UploadCancellation | None = None,
 ) -> Tuple[str, int]:
     """Concatenate *paths* into *destination* with bounded-chunk SHA-256 hashing."""
     bounded = resolve_chunk_bytes(chunk_size)
@@ -331,8 +482,12 @@ def hash_paths_concat(
         tmp_path = Path(tmp_name)
         with os.fdopen(fd, "wb") as out:
             for path in paths:
+                if cancellation is not None:
+                    cancellation.check_cancelled()
                 with Path(path).open("rb") as handle:
                     while True:
+                        if cancellation is not None:
+                            cancellation.check_cancelled()
                         chunk = handle.read(bounded)
                         if not chunk:
                             break
@@ -399,6 +554,7 @@ class StreamingFileStorage(FileStorage):
         chunk_size: int | None = None,
         temp_dir: str | Path | None = None,
         expected_size: int | None = None,
+        cancellation: UploadCancellation | None = None,
     ):
         super().__init__(stream, filename, content_type=content_type)
         self._max_size = max_size
@@ -406,6 +562,7 @@ class StreamingFileStorage(FileStorage):
         self._temp_dir = resolve_temp_dir(temp_dir)
         self._expected_size = expected_size
         self._materialized_path: Optional[Path] = None
+        self._cancellation = cancellation
         self._bytes_written = 0
         self._hash_computed = False
         self._digest: Optional[str] = None
@@ -460,6 +617,7 @@ class StreamingFileStorage(FileStorage):
             expected_size=self._expected_size,
             progress=self._progress,
             progress_callback=progress_callback,
+            cancellation=self._cancellation,
         )
         self._bytes_written = written
         self._digest = digest
@@ -474,7 +632,10 @@ class StreamingFileStorage(FileStorage):
             pass
 
 
-def create_streaming_file_storage(field_storage: FileStorage) -> StreamingFileStorage:
+def create_streaming_file_storage(
+    field_storage: FileStorage,
+    cancellation: UploadCancellation | None = None,
+) -> StreamingFileStorage:
     """Wrap a Werkzeug ``FileStorage`` with bounded-chunk streaming hashing."""
     config = _upload_config()
     max_size = resolve_max_bytes()
@@ -491,6 +652,7 @@ def create_streaming_file_storage(field_storage: FileStorage) -> StreamingFileSt
         max_size=max_size,
         chunk_size=chunk_size,
         temp_dir=temp_dir,
+        cancellation=cancellation,
     )
 
 
@@ -529,6 +691,11 @@ class SessionAuthError(UploadSessionError):
 class SessionStateError(UploadSessionError):
     def __init__(self, message: str = "upload session is not in a valid state", *, code: str = "SESSION_INVALID_STATE", status_code: int = 400):
         super().__init__(message, code=code, status_code=status_code)
+
+
+class UploadCancelledError(UploadSessionError):
+    def __init__(self, message: str = "upload cancelled"):
+        super().__init__(message, code="UPLOAD_CANCELLED", status_code=409)
 
 
 class ContentHashMismatchError(UploadSessionError):
@@ -738,6 +905,32 @@ class ResumableUploadSessionStore:
         self._default_chunk_size = resolve_chunk_bytes(default_chunk_size)
         self._default_max_size = default_max_size
         self._max_chunks = max(1, int(max_chunks))
+        # shortcut: cancelled handles stay until cleanup_session (only commit calls it);
+        # add an expiry sweep if abandoned sessions ever accumulate.
+        self._cancellations = UploadSessionRegistry()
+
+    def cancellation_handle(self, session_id: str) -> UploadCancellation:
+        """Return the in-memory cancellation handle (call only after authenticating)."""
+        return self._cancellations.get_or_create(session_id, self._session_dir(session_id))
+
+    def cancel_session(
+        self,
+        session_id: str,
+        *,
+        session_token: str | None = None,
+        owner: str | None = None,
+        admission_controller=None,
+    ) -> UploadCancellation:
+        """Cancel an authenticated session; temp files go once the last writer stops."""
+        self.authenticate_session(session_id, session_token=session_token, owner=owner)
+        handle = self.cancellation_handle(session_id)
+        if not self._cancellations.cancel(session_id, admission_controller):
+            raise SessionStateError(
+                "upload session cannot be cancelled",
+                code="UPLOAD_NOT_CANCELLABLE",
+                status_code=409,
+            )
+        return handle
 
     def _session_dir(self, session_id: str) -> Path:
         if not isinstance(session_id, str) or not _SESSION_ID_RE.match(session_id):
@@ -840,6 +1033,7 @@ class ResumableUploadSessionStore:
             max_chunks=self._max_chunks,
         )
         self._save_manifest(session)
+        self._cancellations.create(session_id, session_dir)
         return session, session_token
 
     def authenticate_session(
@@ -916,6 +1110,7 @@ class ResumableUploadSessionStore:
         owner: str | None = None,
         chunk_sha256: str | None = None,
         expected_size: int | None = None,
+        admission_ticket_id: str | None = None,
     ) -> Tuple[ChunkProgress, int]:
         """Read, hash, encrypt, and atomically persist a single bounded chunk.
 
@@ -927,60 +1122,64 @@ class ResumableUploadSessionStore:
         if chunk_index < 0 or chunk_index >= session.max_chunks:
             raise UploadSessionError("chunk_index is out of bounds", code="INVALID_CHUNK_INDEX", status_code=400)
 
-        expected_chunk_hash = _normalize_sha256(chunk_sha256)
-        expected = max(0, int(expected_size)) if expected_size is not None else None
-        previous_bytes = session.chunks[chunk_index].bytes_written if chunk_index in session.chunks else 0
-        other_bytes = session.total_bytes - previous_bytes
+        handle = self.cancellation_handle(session_id)
+        with handle.writer(admission_ticket_id):
+            expected_chunk_hash = _normalize_sha256(chunk_sha256)
+            expected = max(0, int(expected_size)) if expected_size is not None else None
+            previous_bytes = session.chunks[chunk_index].bytes_written if chunk_index in session.chunks else 0
+            other_bytes = session.total_bytes - previous_bytes
 
-        bounded = session.chunk_size
-        hasher = hashlib.sha256()
-        buffer = bytearray()
-        bytes_read = 0
+            bounded = session.chunk_size
+            hasher = hashlib.sha256()
+            buffer = bytearray()
+            bytes_read = 0
 
-        while True:
-            try:
-                piece = source.read(bounded)
-            except _DISCONNECT_EXCEPTIONS as exc:
+            while True:
+                handle.check_cancelled()
+                try:
+                    piece = source.read(bounded)
+                except _DISCONNECT_EXCEPTIONS as exc:
+                    raise PrematureUploadTerminationError(
+                        bytes_received=bytes_read,
+                        expected_bytes=expected,
+                    ) from exc
+                if not piece:
+                    break
+                bytes_read += len(piece)
+                if session.max_size is not None and (other_bytes + bytes_read) > session.max_size:
+                    raise RequestEntityTooLarge("Upload exceeds size limit")
+                hasher.update(piece)
+                buffer.extend(piece)
+
+            if expected is not None and bytes_read < expected:
                 raise PrematureUploadTerminationError(
                     bytes_received=bytes_read,
                     expected_bytes=expected,
-                ) from exc
-            if not piece:
-                break
-            bytes_read += len(piece)
-            if session.max_size is not None and (other_bytes + bytes_read) > session.max_size:
-                raise RequestEntityTooLarge("Upload exceeds size limit")
-            hasher.update(piece)
-            buffer.extend(piece)
+                )
 
-        if expected is not None and bytes_read < expected:
-            raise PrematureUploadTerminationError(
-                bytes_received=bytes_read,
-                expected_bytes=expected,
+            computed_hash = hasher.hexdigest()
+            if expected_chunk_hash is not None and not hmac.compare_digest(computed_hash, expected_chunk_hash):
+                raise ContentHashMismatchError("chunk hash verification failed")
+
+            handle.check_cancelled()
+            dek = self._unwrap_dek(session)
+            nonce = os.urandom(_NONCE_BYTES)
+            aad = self._chunk_aad(session.session_id, session.owner, chunk_index)
+            ciphertext = AESGCM(dek).encrypt(nonce, bytes(buffer), aad)
+
+            _atomic_write_bytes(self._chunk_path(session.session_id, chunk_index), ciphertext)
+
+            progress = ChunkProgress(
+                index=chunk_index,
+                bytes_written=bytes_read,
+                sha256=computed_hash,
+                nonce_b64=base64.b64encode(nonce).decode("ascii"),
+                ciphertext_bytes=len(ciphertext),
             )
-
-        computed_hash = hasher.hexdigest()
-        if expected_chunk_hash is not None and not hmac.compare_digest(computed_hash, expected_chunk_hash):
-            raise ContentHashMismatchError("chunk hash verification failed")
-
-        dek = self._unwrap_dek(session)
-        nonce = os.urandom(_NONCE_BYTES)
-        aad = self._chunk_aad(session.session_id, session.owner, chunk_index)
-        ciphertext = AESGCM(dek).encrypt(nonce, bytes(buffer), aad)
-
-        _atomic_write_bytes(self._chunk_path(session.session_id, chunk_index), ciphertext)
-
-        progress = ChunkProgress(
-            index=chunk_index,
-            bytes_written=bytes_read,
-            sha256=computed_hash,
-            nonce_b64=base64.b64encode(nonce).decode("ascii"),
-            ciphertext_bytes=len(ciphertext),
-        )
-        session.chunks[chunk_index] = progress
-        session.total_bytes = other_bytes + bytes_read
-        self._save_manifest(session)
-        return progress, session.total_bytes
+            session.chunks[chunk_index] = progress
+            session.total_bytes = other_bytes + bytes_read
+            self._save_manifest(session)
+            return progress, session.total_bytes
 
     def assemble_and_verify(
         self,
@@ -1012,63 +1211,67 @@ class ResumableUploadSessionStore:
                 raise ContentHashMismatchError("commit hash does not match session expected hash")
         effective_expected_hash = commit_expected_hash or session.expected_sha256
 
-        dek = self._unwrap_dek(session)
-        aesgcm = AESGCM(dek)
-        dest = Path(destination)
-        dest.parent.mkdir(parents=True, exist_ok=True)
+        handle = self.cancellation_handle(session_id)
+        with handle.writer():
+            handle.mark_committing()
+            dek = self._unwrap_dek(session)
+            aesgcm = AESGCM(dek)
+            dest = Path(destination)
+            dest.parent.mkdir(parents=True, exist_ok=True)
 
-        final_hasher = hashlib.sha256()
-        total_written = 0
-        tmp_path: Optional[Path] = None
+            final_hasher = hashlib.sha256()
+            total_written = 0
+            tmp_path: Optional[Path] = None
 
-        try:
-            fd, tmp_name = tempfile.mkstemp(prefix="harpocrates-assemble-", dir=str(dest.parent))
-            tmp_path = Path(tmp_name)
-            with os.fdopen(fd, "wb") as out:
-                for idx in indices:
-                    chunk_meta = session.chunks[idx]
-                    chunk_file = self._chunk_path(session.session_id, idx)
-                    if not chunk_file.exists():
-                        raise SessionStateError("persisted chunk file is missing", code="SESSION_INCOMPLETE", status_code=400)
-                    ciphertext = chunk_file.read_bytes()
-                    nonce = base64.b64decode(chunk_meta.nonce_b64)
-                    aad = self._chunk_aad(session.session_id, session.owner, idx)
+            try:
+                fd, tmp_name = tempfile.mkstemp(prefix="harpocrates-assemble-", dir=str(dest.parent))
+                tmp_path = Path(tmp_name)
+                with os.fdopen(fd, "wb") as out:
+                    for idx in indices:
+                        handle.check_cancelled()
+                        chunk_meta = session.chunks[idx]
+                        chunk_file = self._chunk_path(session.session_id, idx)
+                        if not chunk_file.exists():
+                            raise SessionStateError("persisted chunk file is missing", code="SESSION_INCOMPLETE", status_code=400)
+                        ciphertext = chunk_file.read_bytes()
+                        nonce = base64.b64decode(chunk_meta.nonce_b64)
+                        aad = self._chunk_aad(session.session_id, session.owner, idx)
+                        try:
+                            plaintext = aesgcm.decrypt(nonce, ciphertext, aad)
+                        except InvalidTag as exc:
+                            raise ContentHashMismatchError("chunk integrity verification failed") from exc
+
+                        chunk_digest = hashlib.sha256(plaintext).hexdigest()
+                        if not hmac.compare_digest(chunk_digest, chunk_meta.sha256):
+                            raise ContentHashMismatchError("chunk digest mismatch during assembly")
+
+                        if session.max_size is not None and (total_written + len(plaintext)) > session.max_size:
+                            raise RequestEntityTooLarge("Upload exceeds size limit")
+
+                        out.write(plaintext)
+                        final_hasher.update(plaintext)
+                        total_written += len(plaintext)
+                    out.flush()
+                    os.fsync(out.fileno())
+
+                final_digest = final_hasher.hexdigest()
+                if session.expected_size is not None and total_written != session.expected_size:
+                    raise ContentHashMismatchError("assembled size does not match expected size")
+                if effective_expected_hash is not None and not hmac.compare_digest(final_digest, effective_expected_hash):
+                    raise ContentHashMismatchError("final content hash does not match expected digest")
+
+                shutil.move(str(tmp_path), str(dest))
+                tmp_path = None
+                return session, final_digest, total_written
+            except Exception:
+                if tmp_path is not None and tmp_path.exists():
+                    tmp_path.unlink(missing_ok=True)
+                if dest.exists():
                     try:
-                        plaintext = aesgcm.decrypt(nonce, ciphertext, aad)
-                    except InvalidTag as exc:
-                        raise ContentHashMismatchError("chunk integrity verification failed") from exc
-
-                    chunk_digest = hashlib.sha256(plaintext).hexdigest()
-                    if not hmac.compare_digest(chunk_digest, chunk_meta.sha256):
-                        raise ContentHashMismatchError("chunk digest mismatch during assembly")
-
-                    if session.max_size is not None and (total_written + len(plaintext)) > session.max_size:
-                        raise RequestEntityTooLarge("Upload exceeds size limit")
-
-                    out.write(plaintext)
-                    final_hasher.update(plaintext)
-                    total_written += len(plaintext)
-                out.flush()
-                os.fsync(out.fileno())
-
-            final_digest = final_hasher.hexdigest()
-            if session.expected_size is not None and total_written != session.expected_size:
-                raise ContentHashMismatchError("assembled size does not match expected size")
-            if effective_expected_hash is not None and not hmac.compare_digest(final_digest, effective_expected_hash):
-                raise ContentHashMismatchError("final content hash does not match expected digest")
-
-            shutil.move(str(tmp_path), str(dest))
-            tmp_path = None
-            return session, final_digest, total_written
-        except Exception:
-            if tmp_path is not None and tmp_path.exists():
-                tmp_path.unlink(missing_ok=True)
-            if dest.exists():
-                try:
-                    dest.unlink()
-                except OSError:
-                    pass
-            raise
+                        dest.unlink()
+                    except OSError:
+                        pass
+                raise
 
     def cleanup_session(self, session_id: str) -> None:
         """Remove a session directory and all encrypted chunk files."""
@@ -1076,6 +1279,10 @@ class ResumableUploadSessionStore:
             session_dir = self._session_dir(session_id)
         except SessionNotFoundError:
             return
+        handle = self._cancellations.get(session_id)
+        if handle is not None:
+            handle.complete()
+            self._cancellations.remove(session_id)
         shutil.rmtree(session_dir, ignore_errors=True)
 
 
