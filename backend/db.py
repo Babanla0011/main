@@ -690,9 +690,15 @@ def find_proof_events_by_video(
 
 def find_proof_events_by_proof_id(proof_id: str) -> list[dict[str, Any]]:
     if not database_url():
-        return [
+        rows = [
             dict(r) for r in _INDEXED_EVENTS.values() if r.get("proof_id") == proof_id
         ]
+        rows.sort(key=lambda r: (
+            r.get("ledger") if r.get("ledger") is not None else float("inf"),
+            r.get("event_index") if r.get("event_index") is not None else float("inf"),
+            r.get("tx_hash") or "",
+        ))
+        return rows
 
     with get_connection() as connection:
         with connection.cursor() as cursor:
@@ -718,10 +724,14 @@ def find_proof_events_by_proof_id(proof_id: str) -> list[dict[str, Any]]:
                     time_attestation,
                     claimed_capture_time,
                     event_index,
+                    ledger,
                     created_at
                 from proof_events
                 where proof_id = %s
-                order by id desc;
+                order by ledger asc nulls last,
+                         event_index asc nulls last,
+                         tx_hash asc nulls last,
+                         id asc;
                 """,
                 (proof_id,),
             )
@@ -2127,12 +2137,18 @@ def insert_indexed_proof_event(
     metadata_hash: str | None = None,
     metadata: dict[str, Any] | None = None,
     created_at: datetime | None = None,
+    ledger: int | None = None,
 ) -> tuple[dict[str, Any], bool]:
     """Insert an on-chain indexed proof event idempotently.
 
     Returns ``(row, created)`` where *created* is ``True`` when a new row was
     written and ``False`` when an existing row with the same ``(tx_hash, event_index)``
     was already present.
+
+    ``ledger`` is the Soroban ledger sequence number for this event.  When
+    present it is the primary sort key for canonical chain ordering so that
+    events within the same ledger are further ordered by ``event_index`` and
+    then ``tx_hash`` rather than by database insertion time.
     """
     global _mock_indexed_id
     if not database_url():
@@ -2151,6 +2167,7 @@ def insert_indexed_proof_event(
             "tx_status": tx_status,
             "contract_id": contract_id,
             "event_index": event_index,
+            "ledger": ledger,
             "metadata": metadata,
             "created_at": now,
         }
@@ -2171,11 +2188,12 @@ def insert_indexed_proof_event(
                     tx_status,
                     contract_id,
                     event_index,
+                    ledger,
                     idempotency_key,
                     metadata,
                     created_at
                 )
-                values (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, coalesce(%s, now()))
+                values (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, coalesce(%s, now()))
                 on conflict (tx_hash, event_index)
                 where tx_hash is not null and event_index is not null
                 do nothing
@@ -2199,6 +2217,7 @@ def insert_indexed_proof_event(
                     time_attestation,
                     claimed_capture_time,
                     event_index,
+                    ledger,
                     created_at;
                 """,
                 (
@@ -2210,6 +2229,7 @@ def insert_indexed_proof_event(
                     tx_status,
                     contract_id,
                     event_index,
+                    ledger,
                     idempotency_key,
                     Jsonb(metadata) if metadata is not None else None,
                     created_at,
@@ -2243,6 +2263,7 @@ def insert_indexed_proof_event(
                     time_attestation,
                     claimed_capture_time,
                     event_index,
+                    ledger,
                     created_at
                 from proof_events
                 where tx_hash = %s and event_index = %s
@@ -2261,15 +2282,29 @@ def insert_indexed_proof_event(
 def get_indexed_proof_events(
     event_keys: list[tuple[str, int]],
 ) -> list[dict[str, Any]]:
-    """Read indexed projection rows for the supplied (tx_hash, event_index) keys."""
+    """Read indexed projection rows for the supplied (tx_hash, event_index) keys.
+
+    Results are returned in canonical chain order:
+    ``ledger ASC NULLS LAST, event_index ASC NULLS LAST, tx_hash ASC``.
+    This matches the total order of Soroban ledger paging tokens and avoids
+    ordering by database insertion time (``id``), which is non-deterministic
+    across concurrent or replayed ingestion runs.
+    """
     if not event_keys:
         return []
     if not database_url():
-        return [
+        rows = [
             dict(_INDEXED_EVENTS[key])
             for key in event_keys
             if key in _INDEXED_EVENTS
         ]
+        # Apply canonical in-memory sort: ledger, event_index, tx_hash
+        rows.sort(key=lambda r: (
+            r.get("ledger") if r.get("ledger") is not None else float("inf"),
+            r.get("event_index") if r.get("event_index") is not None else float("inf"),
+            r.get("tx_hash") or "",
+        ))
+        return rows
 
     tx_hashes, event_indexes = zip(*event_keys)
     with get_connection() as connection:
@@ -2277,11 +2312,14 @@ def get_indexed_proof_events(
             cursor.execute(
                 """
                 select tx_hash, event_index, event_type, proof_id, contract_id,
-                       tx_status, metadata
+                       tx_status, ledger, metadata
                 from proof_events
                 where (tx_hash, event_index) in (
                     select * from unnest(%s::text[], %s::integer[])
-                );
+                )
+                order by ledger asc nulls last,
+                         event_index asc nulls last,
+                         tx_hash asc;
                 """,
                 (list(tx_hashes), list(event_indexes)),
             )
