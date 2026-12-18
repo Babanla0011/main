@@ -493,3 +493,13 @@ def test_interop_rejects_stale_key_wrong_network_wrong_proof_and_oversized_qr():
 
     with pytest.raises(ValueError, match="QR payload size limit"):
         decode_receipt_from_qr("A" * (MAX_QR_PAYLOAD_BYTES + 1))
+
+
+def test_receipt_remains_unsigned_when_key_history_is_requested():
+    # Public signing-key history is served by a separate read-only endpoint.
+    # The unsigned receipt model must not embed key material or signatures.
+    receipt = build_verification_receipt(context())
+
+    assert "signingKeys" not in receipt
+    assert "keyHistory" not in receipt
+    assert "signature" not in receipt

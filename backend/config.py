@@ -95,6 +95,9 @@ class AppConfig:
     # Index rebuild dry-run: build a temporary projection and report diffs only.
     index_rebuild_dry_run_enabled: bool = False
     index_rebuild_dry_run_max_events: int = 100_000
+    # Public receipt signing-key history: bounded number of entries served by the
+    # read-only key-history endpoint. Public keys only; never private material.
+    receipt_key_history_max_entries: int = 100
 
     registration_reconcile_state_dir: str = ""
     stellar_network_passphrase: str = ""
@@ -187,6 +190,7 @@ def load_config() -> AppConfig:
         upload_temp_budget_bytes=_optional_nonnegative_int_env("UPLOAD_TEMP_BUDGET_BYTES"),
         index_rebuild_dry_run_enabled=_bool_env("INDEX_REBUILD_DRY_RUN_ENABLED", False),
         index_rebuild_dry_run_max_events=_int_env("INDEX_REBUILD_DRY_RUN_MAX_EVENTS", 100_000),
+        receipt_key_history_max_entries=_int_env("RECEIPT_KEY_HISTORY_MAX_ENTRIES", 100),
     )
 
 
