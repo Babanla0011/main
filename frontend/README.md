@@ -122,6 +122,20 @@ is persisted under `harpocrates:credential-vault`.
   `VaultEnvelopeSizeError` / validation error (or `false` on decryption failure)
   while preserving the existing encrypted vault.
 
+## Cross-tab vault change detection & recovery
+
+The client-side credential vault (`src/credentialVault.ts`) and safe-storage wrappers (`src/safeStorage.ts`) provide explicit cross-tab vault change detection:
+
+- **Stale view invalidation**: When another browser tab modifies, replaces, or removes the encrypted vault envelope in `localStorage`, any currently unlocked vault view in other tabs is immediately invalidated (`isStale(): true`). Active seeds and cryptographic keys in memory are quarantined and access via `getSeeds()` fails-closed (`null`) to prevent accidental generation of stale proof witnesses.
+- **Active work preservation**: In-progress witness material and user-registered session work are preserved in a quarantined recovery record (`getPreservedWork()`) until the user selects an explicit recovery action or the inactivity auto-lock fires, which wipes it like an unlocked session.
+- **Explicit recovery actions**:
+  - `reload`: Discards the local stale session, reloads from storage, and prompts for the new vault passphrase (or unlocks directly if supplied).
+  - `overwrite`: Re-encrypts the preserved active work into browser storage under a new passphrase, restoring the session to a valid unlocked state.
+  - `discard`: Discards and zeroes out the quarantined active work and cleanly locks the vault.
+- **Scope and fail-closed checks**: Only the live `localStorage` vault takes part; vaults on injected or isolated storage (including recovery rehearsals) neither detect cross-tab changes nor send or receive lock broadcasts. A changed envelope is classified (`envelope-updated` / `envelope-corrupted`) only through the size-bounded `parseVaultEnvelope` path and is never adopted; `reload` re-reads it through the normal `unlock` validation, and `overwrite` writes a fresh `v: 2` envelope.
+- **Interaction with cross-tab lock**: Storage events never lock or broadcast on their own, and recovery actions lock only the local tab. A `credential-vault-lock` broadcast (or any `lock()`) also discards quarantined preserved work.
+- **React integration**: `useCredentialVault` and `<VaultRecoveryBanner />` surface real-time stale notifications and recovery controls with accessible ARIA announcements.
+
 ## Batch verification exports & comparison
 
 `src/batchExport.ts` exports privacy-safe batch results (`harpocrates-batch-report` v1)

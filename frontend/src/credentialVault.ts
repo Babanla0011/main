@@ -4,6 +4,7 @@ import {
   classifyErrorCode,
   createIsolatedStateContainer,
   createSafeStorage,
+  addCrossTabStorageListener,
   type SafeStorageLike,
   type VaultErrorCode,
 } from './safeStorage'
@@ -118,6 +119,31 @@ export interface VaultEnvelopeV2 {
 }
 
 export type VaultEnvelope = VaultEnvelopeV1 | VaultEnvelopeV2
+
+export type VaultStatus = 'locked' | 'unlocked' | 'stale'
+
+export type StaleReason = 'envelope-updated' | 'envelope-removed' | 'envelope-corrupted'
+
+export type RecoveryAction = 'reload' | 'overwrite' | 'discard'
+
+export interface PreservedActiveWork {
+  readonly seeds: SeedPair
+  readonly capturedAt: number
+  readonly staleReason: StaleReason
+  readonly customData?: unknown
+}
+
+export type VaultEvent =
+  | { type: 'stale'; reason: StaleReason; preservedWork: PreservedActiveWork }
+  | { type: 'recovered'; action: RecoveryAction }
+  | { type: 'locked' }
+  | { type: 'unlocked' }
+
+export type VaultEventListener = (event: VaultEvent) => void
+
+export interface RecoveryOptions {
+  password?: string
+}
 
 export interface VaultMigrationResult {
   migrated: boolean
@@ -635,6 +661,16 @@ export function buildVaultBackupPreview(rawEnvelope: string | null): VaultBackup
   }
 }
 
+/** Classify a changed stored envelope via the strict size-bounded parse path; never adopts it. */
+function classifyChangedEnvelope(serialized: string): StaleReason {
+  try {
+    parseVaultEnvelope(serialized)
+    return 'envelope-updated'
+  } catch {
+    return 'envelope-corrupted'
+  }
+}
+
 /** Default storage: window.localStorage, resolved on each call so test doubles apply. */
 const browserLocalStorage: SafeStorageLike = {
   getItem: (key) => window.localStorage.getItem(key),
@@ -668,6 +704,15 @@ export class CredentialVault {
   private inactivityTimeoutMs: number
   private storage: SafeStorageLike
 
+  // Cross-tab change detection and active work recovery state (live browser vault only)
+  private currentEnvelopeRaw: string | null = null
+  private staleReason: StaleReason | null = null
+  private preservedWork: PreservedActiveWork | null = null
+  private customActiveWork: unknown = null
+  private unsubscribeStorage: (() => void) | null = null
+  private lockChannelHandler: ((event: MessageEvent) => void) | null = null
+  private listeners: Set<VaultEventListener> = new Set()
+
   constructor(
     optionsOrTimeout: number | CredentialVaultOptions = DEFAULT_TIMEOUT_MS,
     storage?: VaultStorage
@@ -681,12 +726,21 @@ export class CredentialVault {
     }
     // Only the live browser vault takes part in cross-tab locking; isolated
     // (rehearsal or injected) vaults must never lock the user's other tabs.
-    if (this.storage !== browserLocalStorage) return
-    // shortcut: listeners are never removed; fine for the app's long-lived vault instances.
-    getVaultLockChannel()?.addEventListener('message', (event: MessageEvent) => {
-      // Lock locally without rebroadcasting, so tabs never loop.
+    if (!this.participatesCrossTab()) return
+    this.lockChannelHandler = (event: MessageEvent) => {
+      // Lock locally without rebroadcasting, so tabs never loop. lockLocally also
+      // discards any quarantined stale-view seeds: a lock elsewhere wins over recovery.
       if (event.data === VAULT_LOCK_MESSAGE) this.lockLocally()
+    }
+    getVaultLockChannel()?.addEventListener('message', this.lockChannelHandler)
+    // Storage events only signal envelope changes; they never lock or broadcast by themselves.
+    this.unsubscribeStorage = addCrossTabStorageListener(VAULT_STORAGE_KEY, () => {
+      this.checkStaleness()
     })
+  }
+
+  private participatesCrossTab(): boolean {
+    return this.storage === browserLocalStorage
   }
 
   private read(key: string, operation: string): string | null {
@@ -726,12 +780,74 @@ export class CredentialVault {
   }
 
   isLocked(): boolean {
-    return this.memoryKey === null || this.seeds === null
+    return this.memoryKey === null || this.seeds === null || this.isStale()
+  }
+
+  isStale(): boolean {
+    return this.checkStaleness()
+  }
+
+  getStatus(): VaultStatus {
+    if (this.isStale()) return 'stale'
+    if (this.isLocked()) return 'locked'
+    return 'unlocked'
+  }
+
+  getStaleReason(): StaleReason | null {
+    return this.staleReason
+  }
+
+  hasPreservedWork(): boolean {
+    return this.preservedWork !== null
+  }
+
+  getPreservedWork(): PreservedActiveWork | null {
+    return this.preservedWork
+  }
+
+  setActiveWork(data: unknown): void {
+    this.customActiveWork = data
+  }
+
+  getActiveWork(): unknown {
+    return this.customActiveWork
   }
 
   getSeeds(): SeedPair | null {
+    if (this.isStale()) {
+      return null
+    }
     this.resetTimeout()
     return this.seeds
+  }
+
+  /**
+   * Detects whether the stored envelope changed underneath an unlocked view (another tab
+   * or vault instance wrote, replaced or removed it). Only the live browser vault takes
+   * part. The new envelope is only classified through the strict parse path; it is never
+   * adopted. Any read failure fails closed into the stale state.
+   */
+  checkStaleness(): boolean {
+    if (this.staleReason !== null) return true
+    if (!this.participatesCrossTab() || this.memoryKey === null || this.seeds === null) return false
+
+    let reason: StaleReason
+    try {
+      const currentStored = this.read(VAULT_STORAGE_KEY, 'checkStaleness')
+      if (currentStored === this.currentEnvelopeRaw) return false
+      reason = currentStored ? classifyChangedEnvelope(currentStored) : 'envelope-removed'
+    } catch {
+      reason = 'envelope-corrupted'
+    }
+    this.invalidateStaleView(reason)
+    return true
+  }
+
+  subscribe(listener: VaultEventListener): () => void {
+    this.listeners.add(listener)
+    return () => {
+      this.listeners.delete(listener)
+    }
   }
 
   hasVault(): boolean {
@@ -758,9 +874,12 @@ export class CredentialVault {
 
     this.write(VAULT_STORAGE_KEY, serialized, 'setup')
     this.remove(VAULT_BACKUP_STORAGE_KEY, 'setup')
+    this.currentEnvelopeRaw = serialized
+    this.clearPreservedWork()
     this.memoryKey = key
     this.seeds = { credentialSeed: seeds.credentialSeed, nullifierSeed: seeds.nullifierSeed }
     this.resetTimeout()
+    this.notifyListeners({ type: 'unlocked' })
   }
 
   /**
@@ -901,6 +1020,8 @@ export class CredentialVault {
     }
 
     this.write(VAULT_STORAGE_KEY, canonical, 'importEnvelope')
+    this.currentEnvelopeRaw = canonical
+    this.clearPreservedWork()
     this.memoryKey = decrypted.key
     this.seeds = decrypted.seeds
     this.resetTimeout()
@@ -927,9 +1048,12 @@ export class CredentialVault {
 
     try {
       const decrypted = await decryptEnvelopeIsolated(currentEnvelope, password)
+      this.currentEnvelopeRaw = currentRaw
+      this.clearPreservedWork()
       this.memoryKey = decrypted.key
       this.seeds = decrypted.seeds
       this.resetTimeout()
+      this.notifyListeners({ type: 'unlocked' })
       return true
     } catch (err) {
       if (err instanceof VaultDecryptionError) {
@@ -942,7 +1066,7 @@ export class CredentialVault {
   /** Lock this vault and tell other tabs to lock theirs. */
   lock(): void {
     this.lockLocally()
-    if (this.storage !== browserLocalStorage) return
+    if (!this.participatesCrossTab()) return
     try {
       getVaultLockChannel()?.postMessage(VAULT_LOCK_MESSAGE)
     } catch {
@@ -951,16 +1075,146 @@ export class CredentialVault {
   }
 
   private lockLocally(): void {
+    // Locking always discards quarantined stale-view seeds as well.
+    this.clearPreservedWork()
     this.memoryKey = null
     zeroSeeds(this.seeds)
     this.seeds = null
     this.clearTimeout()
+    this.notifyListeners({ type: 'locked' })
+  }
+
+  async recover(action: 'reload', options?: RecoveryOptions): Promise<boolean>
+  async recover(action: 'overwrite', options: { password: string }): Promise<void>
+  async recover(action: 'discard'): Promise<void>
+  async recover(action: RecoveryAction, options?: RecoveryOptions): Promise<boolean | void> {
+    if (action === 'discard') {
+      // Local only: resolving this tab's stale view must not lock the tab that wrote the vault.
+      this.lockLocally()
+      this.notifyListeners({ type: 'recovered', action: 'discard' })
+      return
+    }
+
+    if (action === 'reload') {
+      this.lockLocally()
+
+      // unlock() re-reads the stored envelope through the strict parse/validation path.
+      let unlocked = false
+      if (options?.password) {
+        unlocked = await this.unlock(options.password)
+      }
+
+      this.notifyListeners({ type: 'recovered', action: 'reload' })
+      return unlocked
+    }
+
+    if (action === 'overwrite') {
+      if (!this.preservedWork?.seeds) {
+        throw new Error('No preserved active work available to overwrite vault')
+      }
+      if (!options?.password) {
+        throw new Error('Password required to overwrite vault envelope')
+      }
+
+      const seedsToPreserve: SeedPair = {
+        credentialSeed: this.preservedWork.seeds.credentialSeed,
+        nullifierSeed: this.preservedWork.seeds.nullifierSeed,
+      }
+
+      await this.setup(options.password, seedsToPreserve)
+      this.notifyListeners({ type: 'recovered', action: 'overwrite' })
+      return
+    }
+
+    throw new Error(`Unsupported recovery action: ${String(action)}`)
+  }
+
+  async handleRecoveryAction(action: RecoveryAction, options?: RecoveryOptions): Promise<boolean> {
+    if (action === 'reload') {
+      return await this.recover('reload', options)
+    }
+    if (action === 'overwrite') {
+      if (!options?.password) {
+        throw new Error('Password required to overwrite vault envelope')
+      }
+      await this.recover('overwrite', { password: options.password })
+      return true
+    }
+    if (action === 'discard') {
+      await this.recover('discard')
+      return true
+    }
+    throw new Error(`Unsupported recovery action: ${String(action)}`)
   }
 
   destroy(): void {
     this.lock()
+    this.currentEnvelopeRaw = null
     this.remove(VAULT_STORAGE_KEY, 'destroy')
     this.remove(VAULT_BACKUP_STORAGE_KEY, 'destroy')
+    this.unsubscribeStorage?.()
+    this.unsubscribeStorage = null
+  }
+
+  /** Detach cross-tab listeners (storage events and the lock channel) and event subscribers. */
+  dispose(): void {
+    this.unsubscribeStorage?.()
+    this.unsubscribeStorage = null
+    if (this.lockChannelHandler) {
+      getVaultLockChannel()?.removeEventListener('message', this.lockChannelHandler)
+      this.lockChannelHandler = null
+    }
+    this.clearTimeout()
+    this.listeners.clear()
+  }
+
+  private invalidateStaleView(reason: StaleReason): void {
+    if (!this.seeds) return
+
+    // Quarantine and preserve active work before zeroing the active session
+    this.preservedWork = {
+      seeds: {
+        credentialSeed: this.seeds.credentialSeed,
+        nullifierSeed: this.seeds.nullifierSeed,
+      },
+      capturedAt: Date.now(),
+      staleReason: reason,
+      customData: this.customActiveWork,
+    }
+    this.staleReason = reason
+
+    // Quarantined plaintext seeds stay bounded by the same inactivity timeout as an
+    // unlocked session: when it fires, lockLocally() wipes them.
+    this.clearTimeout()
+    if (this.inactivityTimeoutMs > 0) {
+      this.timeoutId = setTimeout(() => {
+        this.lockLocally()
+      }, this.inactivityTimeoutMs)
+    }
+
+    zeroSeeds(this.seeds)
+    this.seeds = null
+    this.memoryKey = null
+
+    this.notifyListeners({ type: 'stale', reason, preservedWork: this.preservedWork })
+  }
+
+  private clearPreservedWork(): void {
+    if (this.preservedWork) {
+      zeroSeeds(this.preservedWork.seeds)
+      this.preservedWork = null
+    }
+    this.staleReason = null
+  }
+
+  private notifyListeners(event: VaultEvent): void {
+    for (const listener of this.listeners) {
+      try {
+        listener(event)
+      } catch {
+        // A faulty subscriber must not block vault state transitions.
+      }
+    }
   }
 
   private resetTimeout(): void {

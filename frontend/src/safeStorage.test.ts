@@ -1,13 +1,14 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import {
+  addCrossTabStorageListener,
   createIsolatedSafeStorage,
   createIsolatedStateContainer,
   safeLocalStorage,
   safeSessionStorage,
+  STORAGE_KEY,
+  VAULT_STORAGE_KEY,
   VaultStorageError,
 } from './safeStorage'
-
-const STORAGE_KEY = 'harpocrates:ui-preferences'
 
 describe.each([
   ['localStorage', safeLocalStorage],
@@ -178,5 +179,142 @@ describe('Isolated storage containers', () => {
     // Browser storages remain completely untouched
     expect(window.localStorage.getItem(STORAGE_KEY)).toBeNull()
     expect(window.sessionStorage.getItem(STORAGE_KEY)).toBeNull()
+  })
+})
+
+describe('addCrossTabStorageListener', () => {
+  beforeEach(() => {
+    window.localStorage.clear()
+    window.sessionStorage.clear()
+    vi.restoreAllMocks()
+  })
+
+  it('notifies listener when storage event matches target key', () => {
+    const listener = vi.fn()
+    const unsubscribe = addCrossTabStorageListener(VAULT_STORAGE_KEY, listener)
+
+    const event = new StorageEvent('storage', {
+      key: VAULT_STORAGE_KEY,
+      oldValue: '{"v":1,"salt":"a"}',
+      newValue: '{"v":1,"salt":"b"}',
+      storageArea: window.localStorage,
+    })
+    window.dispatchEvent(event)
+
+    expect(listener).toHaveBeenCalledOnce()
+    expect(listener).toHaveBeenCalledWith({
+      key: VAULT_STORAGE_KEY,
+      oldValue: '{"v":1,"salt":"a"}',
+      newValue: '{"v":1,"salt":"b"}',
+      storageArea: window.localStorage,
+    })
+
+    unsubscribe()
+  })
+
+  it('notifies listener when storage is cleared (key is null)', () => {
+    const listener = vi.fn()
+    const unsubscribe = addCrossTabStorageListener(VAULT_STORAGE_KEY, listener)
+
+    const clearEvent = new StorageEvent('storage', {
+      key: null,
+      oldValue: null,
+      newValue: null,
+      storageArea: window.localStorage,
+    })
+    window.dispatchEvent(clearEvent)
+
+    expect(listener).toHaveBeenCalledOnce()
+    expect(listener).toHaveBeenCalledWith({
+      key: null,
+      oldValue: null,
+      newValue: null,
+      storageArea: window.localStorage,
+    })
+
+    unsubscribe()
+  })
+
+  it('ignores storage events for other keys', () => {
+    const listener = vi.fn()
+    const unsubscribe = addCrossTabStorageListener(VAULT_STORAGE_KEY, listener)
+
+    const irrelevantEvent = new StorageEvent('storage', {
+      key: 'some-other-key',
+      oldValue: 'old',
+      newValue: 'new',
+      storageArea: window.localStorage,
+    })
+    window.dispatchEvent(irrelevantEvent)
+
+    expect(listener).not.toHaveBeenCalled()
+    unsubscribe()
+  })
+
+  it('ignores storage events originating from sessionStorage', () => {
+    const listener = vi.fn()
+    const unsubscribe = addCrossTabStorageListener(VAULT_STORAGE_KEY, listener)
+
+    const sessionEvent = new StorageEvent('storage', {
+      key: VAULT_STORAGE_KEY,
+      oldValue: 'old',
+      newValue: 'new',
+      storageArea: window.sessionStorage,
+    })
+    window.dispatchEvent(sessionEvent)
+
+    expect(listener).not.toHaveBeenCalled()
+    unsubscribe()
+  })
+
+  it('stops listening when unsubscribed', () => {
+    const listener = vi.fn()
+    const unsubscribe = addCrossTabStorageListener(VAULT_STORAGE_KEY, listener)
+
+    unsubscribe()
+
+    const event = new StorageEvent('storage', {
+      key: VAULT_STORAGE_KEY,
+      oldValue: 'a',
+      newValue: 'b',
+      storageArea: window.localStorage,
+    })
+    window.dispatchEvent(event)
+
+    expect(listener).not.toHaveBeenCalled()
+  })
+
+  it('safeLocalStorage.onKeyChange provides equivalent listener', () => {
+    const listener = vi.fn()
+    const unsubscribe = safeLocalStorage.onKeyChange(VAULT_STORAGE_KEY, listener)
+
+    const event = new StorageEvent('storage', {
+      key: VAULT_STORAGE_KEY,
+      oldValue: null,
+      newValue: 'new-envelope',
+      storageArea: window.localStorage,
+    })
+    window.dispatchEvent(event)
+
+    expect(listener).toHaveBeenCalledOnce()
+    unsubscribe()
+  })
+
+  it('onKeyChange never fires for sessionStorage or isolated targets', () => {
+    const listener = vi.fn()
+    const unsubSession = safeSessionStorage.onKeyChange(VAULT_STORAGE_KEY, listener)
+    const unsubIsolated = createIsolatedSafeStorage().onKeyChange(VAULT_STORAGE_KEY, listener)
+
+    window.dispatchEvent(
+      new StorageEvent('storage', {
+        key: VAULT_STORAGE_KEY,
+        newValue: 'new-envelope',
+        storageArea: window.localStorage,
+      })
+    )
+
+    expect(listener).not.toHaveBeenCalled()
+    unsubSession()
+    unsubIsolated()
   })
 })
