@@ -375,6 +375,57 @@ class ReconcileTransportTest(unittest.TestCase):
         self.assertIsNone(store.load())
 
 
+class RepairPreviewTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.state_dir = Path(self._tmp.name)
+        self.deployment = rr.DeploymentIdentity(
+            release_id=RELEASE_ID,
+            network=NETWORK,
+            network_passphrase=PASSPHRASE,
+        )
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def test_preview_proposes_update_from_chain_evidence_without_writing(self) -> None:
+        rows = [{"id": 1, "tx_hash": "a" * 64, "tx_status": "pending", "revision": 3}]
+        lookups: list[str] = []
+
+        def lookup(tx_hash: str) -> rr.ChainEvidence:
+            lookups.append(tx_hash)
+            return rr.ChainEvidence(tx_hash=tx_hash, status="confirmed", ledger=150)
+
+        preview = rr.preview_registration_repairs(rows, lookup).to_dict()
+
+        self.assertEqual(lookups, ["a" * 64])
+        self.assertEqual(preview["writesPlanned"], 1)
+        item = preview["items"][0]
+        self.assertEqual(item["proposedStatus"], "confirmed")
+        self.assertEqual(item["expectedRevision"], 3)
+        self.assertEqual(item["txHashPrefix"], "a" * 12)
+        self.assertEqual(rows[0]["tx_status"], "pending")
+
+    def test_preview_flags_contradictory_terminal_record_and_plans_no_write(self) -> None:
+        rows = [{"id": 2, "tx_hash": "b" * 64, "tx_status": "failed", "revision": 1}]
+
+        preview = rr.preview_registration_repairs(
+            rows, lambda tx_hash: rr.ChainEvidence(tx_hash=tx_hash, status="confirmed")
+        )
+
+        self.assertEqual(preview.writes_planned, 0)
+        self.assertEqual(preview.contradictions, 1)
+        self.assertIsNone(preview.items[0].proposed_status)
+
+    def test_preview_leaves_unindexed_transaction_without_proposal(self) -> None:
+        rows = [{"id": 3, "tx_hash": "c" * 64, "tx_status": "pending", "revision": 0}]
+
+        preview = rr.preview_registration_repairs(rows, lambda tx_hash: None)
+
+        self.assertEqual(preview.writes_planned, 0)
+        self.assertIsNone(preview.items[0].chain_evidence)
+
+
 class DeploymentIdentityTest(unittest.TestCase):
     def test_from_config_uses_existing_release_network(self) -> None:
         config = SimpleNamespace(release_id=RELEASE_ID, release_network=NETWORK)

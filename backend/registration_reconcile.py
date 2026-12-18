@@ -29,10 +29,10 @@ import inspect
 import json
 import tempfile
 import threading
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Iterable, Mapping
 
 from db import list_pending_registration_txs, update_tx_status
 from tx_verification import (
@@ -838,3 +838,131 @@ def reconcile_registration_checkpoint(
             "ledger observation came from another deployment configuration"
         )
     return store.record(observation.last_trusted_ledger)
+
+
+@dataclass(frozen=True)
+class ChainEvidence:
+    """Redacted on-chain evidence for one transaction hash."""
+
+    tx_hash: str
+    status: str
+    ledger: int | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {"txHashPrefix": self.tx_hash[:12], "status": self.status, "ledger": self.ledger}
+
+
+@dataclass(frozen=True)
+class RepairPreviewItem:
+    """One proposed database update. Previewing never applies it."""
+
+    row_id: str
+    tx_hash: str
+    expected_revision: int
+    current_status: str
+    proposed_status: str | None
+    chain_evidence: ChainEvidence | None
+    contradictory: bool = False
+    reason: str = ""
+
+    @property
+    def will_update(self) -> bool:
+        return (not self.contradictory) and self.proposed_status is not None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "rowId": self.row_id,
+            "txHashPrefix": self.tx_hash[:12],
+            "expectedRevision": self.expected_revision,
+            "currentStatus": self.current_status,
+            "proposedStatus": self.proposed_status,
+            "chainEvidence": (
+                self.chain_evidence.to_dict() if self.chain_evidence is not None else None
+            ),
+            "contradictory": self.contradictory,
+            "willUpdate": self.will_update,
+            "reason": self.reason,
+        }
+
+
+@dataclass(frozen=True)
+class RepairPreview:
+    items: tuple[RepairPreviewItem, ...] = field(default_factory=tuple)
+
+    @property
+    def writes_planned(self) -> int:
+        return sum(1 for item in self.items if item.will_update)
+
+    @property
+    def contradictions(self) -> int:
+        return sum(1 for item in self.items if item.contradictory)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "writesPlanned": self.writes_planned,
+            "contradictions": self.contradictions,
+            "items": [item.to_dict() for item in self.items],
+        }
+
+
+def preview_registration_repairs(
+    rows: Iterable[Mapping[str, Any]],
+    chain_lookup: Callable[[str], ChainEvidence | None],
+) -> RepairPreview:
+    """Compute proposed updates for registration rows without writing anything.
+
+    Each row mapping must provide `id`, `tx_hash`, `tx_status` and `revision`.
+    `chain_lookup` is a read-only query returning chain evidence or None when the
+    transaction is not yet indexed. A row whose stored terminal status disagrees
+    with chain evidence is flagged contradictory and receives no proposed update.
+    """
+    items: list[RepairPreviewItem] = []
+    for row in rows:
+        row_id = str(row["id"])
+        tx_hash = _require_text("tx_hash", row["tx_hash"])
+        revision = int(row["revision"])
+        current = str(row.get("tx_status") or "pending")
+        evidence = chain_lookup(tx_hash)
+
+        if evidence is None:
+            items.append(
+                RepairPreviewItem(
+                    row_id=row_id,
+                    tx_hash=tx_hash,
+                    expected_revision=revision,
+                    current_status=current,
+                    proposed_status=None,
+                    chain_evidence=None,
+                    reason="transaction not yet indexed on chain",
+                )
+            )
+            continue
+
+        if current in TERMINAL_STATUSES and current != evidence.status:
+            items.append(
+                RepairPreviewItem(
+                    row_id=row_id,
+                    tx_hash=tx_hash,
+                    expected_revision=revision,
+                    current_status=current,
+                    proposed_status=None,
+                    chain_evidence=evidence,
+                    contradictory=True,
+                    reason="stored terminal status contradicts chain evidence",
+                )
+            )
+            continue
+
+        proposed = evidence.status if evidence.status != current else None
+        items.append(
+            RepairPreviewItem(
+                row_id=row_id,
+                tx_hash=tx_hash,
+                expected_revision=revision,
+                current_status=current,
+                proposed_status=proposed,
+                chain_evidence=evidence,
+                reason="status update proposed" if proposed else "already consistent",
+            )
+        )
+    return RepairPreview(items=tuple(items))
