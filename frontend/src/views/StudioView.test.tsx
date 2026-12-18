@@ -101,6 +101,9 @@ function makeEvidence(overrides: Partial<UseEvidenceReturn>): UseEvidenceReturn 
     hashProgress: null,
     cancelProving: vi.fn(),
     cancelProving: vi.fn(),
+    interruptedSession: { category: 'none', fileName: null, interruptedAt: null },
+    resumeEvidence: vi.fn(),
+    discardEvidence: vi.fn(),
     ...overrides,
   }
 }

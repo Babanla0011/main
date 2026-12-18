@@ -142,5 +142,46 @@ describe('useEvidence pre-registration review', () => {
     expect(result.current.registration).toBeNull()
     expect(result.current.message).toMatch(/review the evidence package before registering/i)
   })
-})
 
+  it('requires a fresh review after resuming an interrupted upload', async () => {
+    const { result } = await prepareReadyEvidence()
+    await act(async () => {
+      await result.current.openReview()
+    })
+    expect(result.current.review).not.toBeNull()
+
+    // Start a replacement run and cancel it mid-hash.
+    hashFileInWorkerMock.mockImplementationOnce(
+      (_file: File, _onProgress: unknown, signal: AbortSignal) =>
+        new Promise<string>((_resolve, reject) => {
+          signal.addEventListener('abort', () => reject(new DOMException('Aborted', 'AbortError')), {
+            once: true,
+          })
+        }),
+    )
+    const nextFile = new File(['next-video'], 'next.mp4', { lastModified: 1700000001000 })
+    let run!: Promise<void>
+    act(() => {
+      run = result.current.handleEvidence(nextFile)
+    })
+    act(() => {
+      result.current.cancelEvidence()
+    })
+    await act(async () => {
+      await run
+    })
+    expect(result.current.interruptedSession.category).toBe('resumable')
+
+    await act(async () => {
+      await result.current.resumeEvidence()
+    })
+    expect(result.current.stage).toBe('ready')
+    expect(result.current.review).toBeNull()
+
+    await act(async () => {
+      await result.current.registerProof('GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF')
+    })
+    expect(result.current.registration).toBeNull()
+    expect(result.current.message).toMatch(/review/i)
+  })
+})

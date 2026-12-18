@@ -80,6 +80,9 @@ function makeEvidence(overrides: Partial<UseEvidenceReturn>): UseEvidenceReturn 
     registerProof: vi.fn(),
     cancelEvidence: vi.fn(),
     cancelProving: vi.fn(),
+    interruptedSession: { category: 'none', fileName: null, interruptedAt: null },
+    resumeEvidence: vi.fn(),
+    discardEvidence: vi.fn(),
     proofPreparation: buildProofPreparationPreview({ proof: null, tier: 'silent' }),
     ...overrides,
   }
