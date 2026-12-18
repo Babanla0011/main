@@ -336,3 +336,29 @@ def test_preserves_compatible_optional_extension_fields():
 
     assert receipt["extensions"]["x-display-hint"] == {"locale": "en-US"}
     assert receipt["extensions"]["critical"] == []
+
+
+def test_accepts_matching_parent_statement_binding():
+    bound = context()
+    bound["parentStatement"] = {"videoHash": "b" * 64, "metadataHash": "c" * 64, "proofId": "a" * 64, "tier": "source"}
+
+    assert build_verification_receipt(bound)["proofId"] == "a" * 64
+
+
+@pytest.mark.parametrize(
+    ("field", "value", "match"),
+    [
+        ("videoHash", "f" * 64, "conflicting evidence"),
+        ("metadataHash", "f" * 64, "conflicting evidence"),
+        ("proofId", "f" * 64, "conflicting derivative identifier"),
+        ("tier", "seal", "conflicting evidence"),
+    ],
+)
+def test_rejects_conflicting_parent_statement_binding(field, value, match):
+    bound = context()
+    parent = {"videoHash": "b" * 64, "metadataHash": "c" * 64, "proofId": "a" * 64, "tier": "source"}
+    parent[field] = value
+    bound["parentStatement"] = parent
+
+    with pytest.raises(ValueError, match=match):
+        build_verification_receipt(bound)
