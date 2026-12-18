@@ -1703,6 +1703,87 @@ code {
   margin: 0;
 }
 
+/* ── Admission & queue state banners ────────────────────────────────────────── */
+.admission-queue-banner {
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+  padding: 0.85rem 1rem;
+  border-radius: 6px;
+  background: rgba(234, 179, 8, 0.12);
+  border: 1px solid rgba(234, 179, 8, 0.45);
+  color: #fef08a;
+  font-size: 0.85rem;
+  line-height: 1.45;
+  margin-bottom: 0.75rem;
+}
+
+.admission-queue-header {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  font-size: 0.9rem;
+  font-weight: 600;
+  color: #fef9c3;
+}
+
+.admission-queue-icon {
+  flex-shrink: 0;
+  font-size: 1rem;
+}
+
+.admission-queue-message {
+  margin: 0;
+  color: rgba(254, 240, 138, 0.9);
+}
+
+.admission-queue-retry-hint {
+  margin: 0;
+  font-size: 0.8rem;
+  color: #fde047;
+}
+
+.retry-upload-btn {
+  align-self: flex-start;
+  margin-top: 0.25rem;
+  padding: 0.35rem 0.75rem;
+  font-size: 0.8rem;
+  cursor: pointer;
+}
+
+.invalid-evidence-banner {
+  display: flex;
+  flex-direction: column;
+  gap: 0.35rem;
+  padding: 0.85rem 1rem;
+  border-radius: 6px;
+  background: rgba(239, 68, 68, 0.12);
+  border: 1px solid rgba(239, 68, 68, 0.45);
+  color: #fca5a5;
+  font-size: 0.85rem;
+  line-height: 1.45;
+  margin-bottom: 0.75rem;
+}
+
+.invalid-evidence-header {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  font-size: 0.9rem;
+  font-weight: 600;
+  color: #fee2e2;
+}
+
+.invalid-evidence-icon {
+  flex-shrink: 0;
+  font-size: 1rem;
+}
+
+.invalid-evidence-message {
+  margin: 0;
+  color: rgba(254, 202, 202, 0.95);
+}
+
 .release-compatibility-banner {
   justify-content: space-between;
   align-items: center;

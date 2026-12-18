@@ -12,7 +12,14 @@
 
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { Building2, Fingerprint, KeyRound } from 'lucide-react'
-import type { IdentityTier, ProofPackage, SilentWitnessProof, Stage } from '../types'
+import type {
+  IdentityTier,
+  ProofPackage,
+  SilentWitnessProof,
+  Stage,
+  UploadAdmissionState,
+  UploadErrorKind,
+} from '../types'
 import type { RegisterProofResult } from '../stellarTypes'
 import type { HashProgress } from '../utils'
 import { FlowCancelledError, isCancellationError, throwIfAborted } from '../utils'
@@ -28,6 +35,12 @@ import {
   PROOF_PREPARATION_VERIFIER_SCOPE,
   type ProofPreparationPreviewResult,
 } from '../proofPreparationPreview'
+import {
+  ApiClientError,
+  isAdmissionError,
+  toAdmissionReason,
+  isInvalidEvidenceError,
+} from '../services/apiError'
 
 export const TIERS = [
   {
@@ -120,7 +133,12 @@ export type UseEvidenceReturn = {
   /** Guided recovery state when the wallet network does not match the required contract network. */
   networkMismatchRecovery: NetworkMismatchRecoveryState | null
   isCancellable: boolean
+  admissionState: UploadAdmissionState | null
+  uploadErrorKind: UploadErrorKind
+  isRejectedUpload: boolean
+  isInvalidEvidence: boolean
   handleEvidence: (nextFile: File | null) => Promise<void>
+  retryUpload: () => Promise<void>
   registerProof: (wallet: string) => Promise<void>
   /** Re-validate the wallet network and selected evidence intent before allowing registration to resume. */
   revalidateNetworkMismatch: (wallet: string) => Promise<boolean>
@@ -152,6 +170,8 @@ export function useEvidence(): UseEvidenceReturn {
   const [networkMismatchRecovery, setNetworkMismatchRecovery] =
     useState<NetworkMismatchRecoveryState | null>(null)
   const [acknowledgedSensitiveFields, setAcknowledgedSensitiveFields] = useState<string[]>([])
+  const [admissionState, setAdmissionState] = useState<UploadAdmissionState | null>(null)
+  const [uploadErrorKind, setUploadErrorKind] = useState<UploadErrorKind>('none')
   // Keep retries safe: a completed proof/wallet pair must never be submitted twice.
   const registrationInFlightRef = useRef<boolean>(false)
   const completedRegistrationRef = useRef<string | null>(null)
@@ -270,6 +290,8 @@ export function useEvidence(): UseEvidenceReturn {
       return Array.from(merged)
     })
     setEvidenceChangeNotice(null)
+    setAdmissionState(null)
+    setUploadErrorKind('none')
   }
 
   function getProofClient(): ProofWorkerClient {
@@ -294,6 +316,9 @@ export function useEvidence(): UseEvidenceReturn {
     const hadPriorEvidence =
       hasSelectedEvidenceRef.current ||
       Boolean(file || proof || registration || processedVideoUrlRef.current)
+
+    setAdmissionState(null)
+    setUploadErrorKind('none')
 
     evidenceFlowAbortRef.current?.abort()
     const controller = new AbortController()
@@ -401,12 +426,44 @@ export function useEvidence(): UseEvidenceReturn {
         timestamp,
         tier: selectedTier,
       })
+      setAdmissionState({
+        status: 'admitted',
+        reason: null,
+        message: 'Upload admitted and processed successfully.',
+        retryAfter: null,
+        retryable: false,
+        actionHint: 'none',
+      })
+      setUploadErrorKind('none')
       setStage('ready')
       setMessage('Embedded evidence package is ready for Stellar registration.')
     } catch (error) {
       if (!isCurrentFlow()) return
       setStage('error')
-      setMessage(error instanceof Error ? error.message : 'Evidence processing failed.')
+      const errorMessage = error instanceof Error ? error.message : 'Evidence processing failed.'
+      setMessage(errorMessage)
+
+      if (isAdmissionError(error)) {
+        const admissionReason = toAdmissionReason(error)
+        const retryAfter = error instanceof ApiClientError ? error.retryAfter : null
+        const actionHint =
+          error instanceof ApiClientError ? (error.action as UploadAdmissionState['actionHint']) : 'retry'
+        setUploadErrorKind('admission_rejected')
+        setAdmissionState({
+          status: 'rejected',
+          reason: admissionReason,
+          message: errorMessage,
+          retryAfter,
+          retryable: true,
+          actionHint: actionHint ?? 'retry',
+        })
+      } else if (isInvalidEvidenceError(error)) {
+        setUploadErrorKind('invalid_evidence')
+        setAdmissionState(null)
+      } else {
+        setUploadErrorKind('unknown')
+        setAdmissionState(null)
+      }
     } finally {
       if (evidenceFlowAbortRef.current === controller) {
         evidenceFlowAbortRef.current = null
@@ -768,6 +825,16 @@ export function useEvidence(): UseEvidenceReturn {
     setMessage(CANCELLED_MESSAGES[sourceStage])
   }
 
+  async function retryUpload() {
+    if (file) {
+      await handleEvidence(file)
+    }
+  }
+
+  const isRejectedUpload =
+    uploadErrorKind === 'admission_rejected' && admissionState?.status === 'rejected'
+  const isInvalidEvidence = uploadErrorKind === 'invalid_evidence'
+
   return {
     selectedTier,
     setSelectedTier,
@@ -791,7 +858,12 @@ export function useEvidence(): UseEvidenceReturn {
     networkMismatch,
     networkMismatchRecovery,
     isCancellable,
+    admissionState,
+    uploadErrorKind,
+    isRejectedUpload,
+    isInvalidEvidence,
     handleEvidence,
+    retryUpload,
     registerProof,
     revalidateNetworkMismatch,
     cancelEvidence,
