@@ -217,6 +217,211 @@ export type BatchSummary = {
   durationMs: number
 }
 
+export type PreflightDuplicateItem = {
+  index: number
+  fileName: string
+  fileSizeBytes: number
+  duplicateOf: string
+  reason: string
+}
+
+export type PreflightUnsupportedItem = {
+  index: number
+  fileName: string
+  fileSizeBytes: number
+  mimeType: string
+  extension: string
+  reason: string
+}
+
+export type PreflightOversizedItem = {
+  index: number
+  fileName: string
+  fileSizeBytes: number
+  maxAllowedBytes: number
+  reason: string
+}
+
+export type BatchPreflightReport = {
+  totalFiles: number
+  totalBytes: number
+  validCount: number
+  duplicateCount: number
+  unsupportedCount: number
+  oversizedCount: number
+  duplicates: PreflightDuplicateItem[]
+  unsupported: PreflightUnsupportedItem[]
+  oversized: PreflightOversizedItem[]
+  hasIssues: boolean
+  canProceed: boolean
+  completedAt: string
+}
+
+export const SUPPORTED_VIDEO_EXTENSIONS = ['.mp4', '.mov', '.webm', '.mkv', '.avi'] as const
+export const SUPPORTED_MANIFEST_EXTENSIONS = ['.json'] as const
+
+/**
+ * Checks if a file is supported based on its file extension and MIME type.
+ */
+export function isSupportedFormat(file: { name: string; type?: string }): {
+  isSupported: boolean
+  extension: string
+  mimeType: string
+  reason?: string
+} {
+  const name = file.name || ''
+  const dotIndex = name.lastIndexOf('.')
+  const extension = dotIndex !== -1 ? name.slice(dotIndex).toLowerCase() : ''
+  const mimeType = (file.type || '').toLowerCase()
+
+  const isVideoExt = (SUPPORTED_VIDEO_EXTENSIONS as readonly string[]).includes(extension)
+  const isManifestExt = (SUPPORTED_MANIFEST_EXTENSIONS as readonly string[]).includes(extension)
+  const isVideoMime = mimeType.startsWith('video/')
+  const isJsonMime = mimeType === 'application/json'
+
+  const isSupported = isVideoExt || isManifestExt || isVideoMime || isJsonMime
+
+  if (!isSupported) {
+    return {
+      isSupported: false,
+      extension,
+      mimeType,
+      reason: `Unsupported format '${extension || mimeType || 'unknown'}'. Harpocrates accepts MP4, MOV, WEBM, MKV, AVI videos or JSON proof manifests.`,
+    }
+  }
+
+  return {
+    isSupported: true,
+    extension,
+    mimeType,
+  }
+}
+
+/**
+ * Formats a raw byte count into human-readable metric string.
+ */
+export function formatBytes(bytes: number): string {
+  if (bytes <= 0) return '0 B'
+  const units = ['B', 'KB', 'MB', 'GB']
+  const i = Math.min(Math.floor(Math.log(bytes) / Math.log(1024)), units.length - 1)
+  const val = bytes / Math.pow(1024, i)
+  return `${val.toFixed(val >= 100 || i === 0 ? 0 : 1)} ${units[i]}`
+}
+
+/**
+ * Fast inspection of batch candidates before expensive hashing or proving.
+ * Reports duplicate inputs, total bytes, unsupported formats, and oversized files.
+ */
+export function runBatchPreflight(
+  files: File[],
+  config: Partial<BatchConfig> = {},
+): BatchPreflightReport {
+  const maxFileSizeBytes = config.maxFileSizeBytes ?? DEFAULT_BATCH_CONFIG.maxFileSizeBytes
+  const maxTotalSizeBytes = config.maxTotalSizeBytes ?? DEFAULT_BATCH_CONFIG.maxTotalSizeBytes
+
+  const duplicates: PreflightDuplicateItem[] = []
+  const unsupported: PreflightUnsupportedItem[] = []
+  const oversized: PreflightOversizedItem[] = []
+
+  let totalBytes = 0
+  let cumulativeBytes = 0
+
+  const seenByNameAndSize = new Map<string, string>()
+  const seenByName = new Map<string, string>()
+
+  const invalidIndices = new Set<number>()
+
+  for (let i = 0; i < files.length; i++) {
+    const file = files[i]
+    totalBytes += file.size
+
+    // 1. Format check
+    const formatCheck = isSupportedFormat(file)
+    if (!formatCheck.isSupported) {
+      invalidIndices.add(i)
+      unsupported.push({
+        index: i,
+        fileName: file.name,
+        fileSizeBytes: file.size,
+        mimeType: formatCheck.mimeType,
+        extension: formatCheck.extension,
+        reason: formatCheck.reason ?? `Unsupported format for '${file.name}'.`,
+      })
+    }
+
+    // 2. Duplicate inputs check (matched before hashing)
+    const nameKey = file.name.toLowerCase()
+    const sizeKey = `${nameKey}:${file.size}`
+    if (seenByNameAndSize.has(sizeKey)) {
+      invalidIndices.add(i)
+      const orig = seenByNameAndSize.get(sizeKey)!
+      duplicates.push({
+        index: i,
+        fileName: file.name,
+        fileSizeBytes: file.size,
+        duplicateOf: orig,
+        reason: `Duplicate input matching '${orig}' (${file.size} bytes).`,
+      })
+    } else if (seenByName.has(nameKey)) {
+      invalidIndices.add(i)
+      const orig = seenByName.get(nameKey)!
+      duplicates.push({
+        index: i,
+        fileName: file.name,
+        fileSizeBytes: file.size,
+        duplicateOf: orig,
+        reason: `Duplicate input file name matching '${orig}'.`,
+      })
+    } else {
+      seenByNameAndSize.set(sizeKey, file.name)
+      seenByName.set(nameKey, file.name)
+    }
+
+    // 3. Size check
+    if (file.size > maxFileSizeBytes) {
+      invalidIndices.add(i)
+      const limitMb = Math.round(maxFileSizeBytes / (1024 * 1024))
+      const fileMb = (file.size / (1024 * 1024)).toFixed(1)
+      oversized.push({
+        index: i,
+        fileName: file.name,
+        fileSizeBytes: file.size,
+        maxAllowedBytes: maxFileSizeBytes,
+        reason: `File exceeds size limit (${fileMb}MB > ${limitMb}MB limit).`,
+      })
+    } else if (cumulativeBytes + file.size > maxTotalSizeBytes) {
+      invalidIndices.add(i)
+      const totalLimitMb = Math.round(maxTotalSizeBytes / (1024 * 1024))
+      oversized.push({
+        index: i,
+        fileName: file.name,
+        fileSizeBytes: file.size,
+        maxAllowedBytes: maxTotalSizeBytes,
+        reason: `Total batch size limit exceeded (${totalLimitMb}MB max).`,
+      })
+    } else {
+      cumulativeBytes += file.size
+    }
+  }
+
+  const validCount = files.length - invalidIndices.size
+
+  return {
+    totalFiles: files.length,
+    totalBytes,
+    validCount,
+    duplicateCount: duplicates.length,
+    unsupportedCount: unsupported.length,
+    oversizedCount: oversized.length,
+    duplicates,
+    unsupported,
+    oversized,
+    hasIssues: duplicates.length > 0 || unsupported.length > 0 || oversized.length > 0,
+    canProceed: validCount > 0,
+    completedAt: new Date().toISOString(),
+  }
+}
+
 export const DEFAULT_BATCH_CONFIG: BatchConfig = {
   maxConcurrency: 3,
   maxFileSizeBytes: 100 * 1024 * 1024, // 100 MB
@@ -729,6 +934,14 @@ export class BatchVerifier {
       this.config,
       this.checkpointCreatedAt ?? undefined,
     )
+  }
+
+  /**
+   * Advisory preflight report over this verifier's limits. Read-only: it never
+   * changes item state, so runBatch keeps its hash-based dedup and limits.
+   */
+  public runPreflight(files: File[]): BatchPreflightReport {
+    return runBatchPreflight(files, this.config)
   }
 
   public cancel(): void {

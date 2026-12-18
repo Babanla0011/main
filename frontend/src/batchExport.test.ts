@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest'
 import {
   BatchCheckpointError,
   type BatchItemResult,
+  type BatchPreflightReport,
   type BatchVerificationCheckpoint,
 } from './batchVerifier'
 import {
@@ -25,6 +26,8 @@ import {
   exportBatchCheckpoint,
   exportBatchComparisonJSON,
   exportBatchJSON,
+  exportPreflightReportCSV,
+  exportPreflightReportJSON,
   exportReceiptCollection,
   parseBatchCheckpoint,
   parseBatchResultManifest,
@@ -798,5 +801,92 @@ describe('batchExport', () => {
     ]
     expect(() => exportBatchJSON(conflicting, 'public')).toThrow(BatchExportConflictError)
     expect(() => exportBatchCSV(conflicting, 'public')).toThrow(BatchExportConflictError)
+  })
+
+  describe('Preflight report exports (issue #1167)', () => {
+    const mockPreflight: BatchPreflightReport = {
+      totalFiles: 3,
+      totalBytes: 5000000,
+      validCount: 1,
+      duplicateCount: 1,
+      unsupportedCount: 1,
+      oversizedCount: 0,
+      hasIssues: true,
+      canProceed: true,
+      completedAt: '2026-11-22T20:00:00.000Z',
+      duplicates: [
+        {
+          index: 1,
+          fileName: 'evidence1.mp4',
+          fileSizeBytes: 1024,
+          duplicateOf: 'evidence1.mp4',
+          reason: "Duplicate input matching 'evidence1.mp4' (1024 bytes).",
+        },
+      ],
+      unsupported: [
+        {
+          index: 2,
+          fileName: 'notes.txt',
+          fileSizeBytes: 200,
+          mimeType: 'text/plain',
+          extension: '.txt',
+          reason: "Unsupported format '.txt'.",
+        },
+      ],
+      oversized: [],
+    }
+
+    it('exportPreflightReportJSON outputs structured preflight JSON', () => {
+      const json = exportPreflightReportJSON(mockPreflight)
+      const parsed = JSON.parse(json) as Record<string, unknown>
+      expect(parsed.protocol).toBe('harpocrates-preflight-report')
+      expect(parsed.totalFiles).toBe(3)
+      expect(parsed.totalBytes).toBe(5000000)
+      expect(parsed.validCount).toBe(1)
+      expect(parsed.duplicateCount).toBe(1)
+      expect(parsed.unsupportedCount).toBe(1)
+      expect(parsed.duplicates).toHaveLength(1)
+      expect(parsed.unsupported).toHaveLength(1)
+    })
+
+    it('exportPreflightReportCSV outputs formatted CSV report', () => {
+      const csv = exportPreflightReportCSV(mockPreflight)
+      expect(csv).toContain('Category,File Name,Size (Bytes),Details,Reason')
+      expect(csv).toContain('Duplicate Input,evidence1.mp4,1024,Duplicate of evidence1.mp4')
+      expect(csv).toContain('Unsupported Format,notes.txt,200')
+    })
+
+    it('exportBatchJSON embeds preflight metrics when provided', () => {
+      const json = exportBatchJSON(mockItems, 'owner-only', mockPreflight)
+      const parsed = JSON.parse(json) as Record<string, unknown>
+      expect(parsed.protocol).toBe('harpocrates-batch-report')
+      expect(parsed.preflight).toBeDefined()
+      const pf = parsed.preflight as Record<string, unknown>
+      expect(pf.totalFiles).toBe(3)
+      expect(pf.duplicateCount).toBe(1)
+      expect(pf.unsupportedCount).toBe(1)
+    })
+
+    it('public preflight exports drop filenames and filename-bearing reasons', () => {
+      const json = exportPreflightReportJSON(mockPreflight, 'public')
+      const csv = exportPreflightReportCSV(mockPreflight, 'public')
+      for (const out of [json, csv]) {
+        expect(out).not.toContain('evidence1.mp4')
+        expect(out).not.toContain('notes.txt')
+        expect(out).not.toContain('.txt')
+      }
+      expect(csv.split('\n')[0]).toBe('Category,Size (Bytes),Details,Input Index')
+      const batchJson = exportBatchJSON(mockItems, 'public', mockPreflight)
+      expect(batchJson).not.toContain('notes.txt')
+    })
+
+    it('escapes spreadsheet formulas in preflight CSV text columns', () => {
+      const csv = exportPreflightReportCSV({
+        ...mockPreflight,
+        duplicates: [{ ...mockPreflight.duplicates[0], fileName: '=HYPERLINK("x")', duplicateOf: '+evil' }],
+      })
+      expect(csv).toContain(`"'=HYPERLINK(""x"")"`)
+      expect(csv).not.toMatch(/,=HYPERLINK/)
+    })
   })
 })

@@ -21,13 +21,17 @@ import {
   BatchVerifier,
   type BatchItemResult,
   type BatchOutcome,
+  type BatchPreflightReport,
   type BatchProgress,
   type BatchSummary,
+  formatBytes,
 } from '../batchVerifier'
 import {
   EXPORT_PRIVACY_PROFILES,
   exportBatchCSV,
   exportBatchJSON,
+  exportPreflightReportCSV,
+  exportPreflightReportJSON,
   exportReceiptCollection,
   type ExportPrivacyProfile,
 } from '../batchExport'
@@ -43,6 +47,7 @@ type FilterType = 'all' | 'confirmed' | 'revoked' | 'unconfirmed' | 'duplicate' 
 export default function BatchVerificationWorkspace({ apiBase, contractId, wallet }: Props) {
   const [verifier] = useState(() => new BatchVerifier({ apiBase, contractId, wallet }))
   const [items, setItems] = useState<BatchItemResult[]>([])
+  const [preflight, setPreflight] = useState<BatchPreflightReport | null>(null)
   const [progress, setProgress] = useState<BatchProgress | null>(null)
   const [summary, setSummary] = useState<BatchSummary | null>(null)
   const [isRunning, setIsRunning] = useState(false)
@@ -76,6 +81,9 @@ export default function BatchVerificationWorkspace({ apiBase, contractId, wallet
       contractId,
       wallet,
     })
+
+    // Cheap preflight over names, types and sizes, shown before any hashing starts.
+    setPreflight(verifier.runPreflight(fileArray))
 
     const initialItems = fileArray.map((file, idx) => ({
       id: `item-${idx}-${Date.now()}`,
@@ -144,6 +152,7 @@ export default function BatchVerificationWorkspace({ apiBase, contractId, wallet
   const clearBatch = () => {
     if (isRunning) cancelBatch()
     setItems([])
+    setPreflight(null)
     setProgress(null)
     setSummary(null)
     setDetailItem(null)
@@ -220,7 +229,7 @@ export default function BatchVerificationWorkspace({ apiBase, contractId, wallet
 
   const exportJSON = () =>
     triggerDownload(
-      exportBatchJSON(items, exportPrivacyProfile),
+      exportBatchJSON(items, exportPrivacyProfile, preflight),
       `harpocrates-batch-report-${exportPrivacyProfile}.json`,
       'application/json',
     )
@@ -228,6 +237,20 @@ export default function BatchVerificationWorkspace({ apiBase, contractId, wallet
     triggerDownload(
       exportBatchCSV(items, exportPrivacyProfile),
       `harpocrates-batch-report-${exportPrivacyProfile}.csv`,
+      'text/csv',
+    )
+  const exportPreflightJSON = () =>
+    preflight &&
+    triggerDownload(
+      exportPreflightReportJSON(preflight, exportPrivacyProfile),
+      `harpocrates-preflight-report-${exportPrivacyProfile}.json`,
+      'application/json',
+    )
+  const exportPreflightCSV = () =>
+    preflight &&
+    triggerDownload(
+      exportPreflightReportCSV(preflight, exportPrivacyProfile),
+      `harpocrates-preflight-report-${exportPrivacyProfile}.csv`,
       'text/csv',
     )
   const exportReceipts = () =>
@@ -430,10 +453,36 @@ export default function BatchVerificationWorkspace({ apiBase, contractId, wallet
                 <FileCheck size={16} aria-hidden="true" />
                 <span>Receipts</span>
               </button>
+              {preflight ? (
+                <>
+                  <button
+                    className="icon-button secondary"
+                    type="button"
+                    onClick={exportPreflightJSON}
+                    disabled={isRunning}
+                    title={`Export Preflight JSON (${EXPORT_PRIVACY_PROFILES[exportPrivacyProfile].label})`}
+                  >
+                    <Download size={16} aria-hidden="true" />
+                    <span>Preflight JSON</span>
+                  </button>
+                  <button
+                    className="icon-button secondary"
+                    type="button"
+                    onClick={exportPreflightCSV}
+                    disabled={isRunning}
+                    title={`Export Preflight CSV (${EXPORT_PRIVACY_PROFILES[exportPrivacyProfile].label})`}
+                  >
+                    <Download size={16} aria-hidden="true" />
+                    <span>Preflight CSV</span>
+                  </button>
+                </>
+              ) : null}
             </div>
           </div>
         ) : null}
       </section>
+
+      {preflight ? <PreflightReportPanel preflight={preflight} /> : null}
 
       {/* Aggregate Metrics Bar */}
       {progress ? (
@@ -724,4 +773,74 @@ function StatusBadge({ status }: { status: BatchOutcome }) {
     default:
       return <span className="badge badge-pending">Pending</span>
   }
+}
+
+function PreflightReportPanel({ preflight }: { preflight: BatchPreflightReport }) {
+  const issueCounts = [
+    preflight.duplicateCount > 0 ? `${preflight.duplicateCount} duplicate input(s)` : null,
+    preflight.unsupportedCount > 0 ? `${preflight.unsupportedCount} unsupported format(s)` : null,
+    preflight.oversizedCount > 0 ? `${preflight.oversizedCount} oversized input(s)` : null,
+  ].filter(Boolean)
+  const issues = [...preflight.unsupported, ...preflight.duplicates, ...preflight.oversized]
+
+  return (
+    <section className="preflight-report-panel" aria-label="Batch Preflight Report">
+      <header className="preflight-report-header">
+        <FileCheck size={20} aria-hidden="true" />
+        <h3>Batch Preflight Report</h3>
+        <span className={`badge ${preflight.hasIssues ? 'badge-unconfirmed' : 'badge-confirmed'}`}>
+          {preflight.hasIssues ? 'Issues Detected' : 'Preflight Passed'}
+        </span>
+      </header>
+
+      <div className="metrics-banner">
+        <div className="metric-card">
+          <span>Total Bytes</span>
+          <strong>{formatBytes(preflight.totalBytes)}</strong>
+        </div>
+        <div className="metric-card">
+          <span>Total Inputs</span>
+          <strong>{preflight.totalFiles}</strong>
+        </div>
+        <div className={`metric-card ${preflight.duplicateCount > 0 ? 'purple' : ''}`}>
+          <span>Duplicate Inputs</span>
+          <strong>{preflight.duplicateCount}</strong>
+        </div>
+        <div className={`metric-card ${preflight.unsupportedCount > 0 ? 'danger' : ''}`}>
+          <span>Unsupported Formats</span>
+          <strong>{preflight.unsupportedCount}</strong>
+        </div>
+        <div className={`metric-card ${preflight.oversizedCount > 0 ? 'error' : ''}`}>
+          <span>Oversized</span>
+          <strong>{preflight.oversizedCount}</strong>
+        </div>
+        <div className="metric-card success">
+          <span>Valid to Verify</span>
+          <strong>{preflight.validCount}</strong>
+        </div>
+      </div>
+
+      {preflight.hasIssues ? (
+        <div className="preflight-alert" role="alert">
+          <p>
+            <AlertTriangle size={16} aria-hidden="true" />
+            <strong>Preflight Notice:</strong> {issueCounts.join(' and ')} detected. Review these inputs before
+            starting verification.
+          </p>
+          <ul>
+            {issues.map((issue, i) => (
+              <li key={i}>
+                <code>{issue.fileName}</code> ({formatBytes(issue.fileSizeBytes)}): {issue.reason}
+              </li>
+            ))}
+          </ul>
+        </div>
+      ) : (
+        <p className="preflight-ok">
+          All {preflight.totalFiles} inputs passed preflight format, size and uniqueness checks (
+          {formatBytes(preflight.totalBytes)}).
+        </p>
+      )}
+    </section>
+  )
 }

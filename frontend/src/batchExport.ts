@@ -7,6 +7,7 @@ import {
   orderBatchResults,
   type BatchItemResult,
   type BatchOutcome,
+  type BatchPreflightReport,
   type BatchResultCategory,
   type BatchVerificationCheckpoint,
 } from './batchVerifier'
@@ -212,7 +213,21 @@ export type BatchResultManifest = {
 export type BatchReportExport = Omit<BatchResultManifest, 'results'> & {
   privacyProfile: ExportPrivacyProfile
   results: CleanBatchReportItem[] | PublicBatchReportItem[]
+  /** Aggregate preflight counts only; never carries filenames, so it is safe for every profile. */
+  preflight?: BatchPreflightSummary
 }
+
+export type BatchPreflightSummary = Pick<
+  BatchPreflightReport,
+  | 'totalFiles'
+  | 'totalBytes'
+  | 'validCount'
+  | 'duplicateCount'
+  | 'unsupportedCount'
+  | 'oversizedCount'
+  | 'canProceed'
+  | 'hasIssues'
+>
 
 export type TrustContextField =
   | 'chainStatus'
@@ -982,6 +997,7 @@ export function exportBatchArchiveManifest(
 export function exportBatchJSON(
   results: BatchItemResult[],
   profile: ExportPrivacyProfile = DEFAULT_EXPORT_PRIVACY_PROFILE,
+  preflight?: BatchPreflightReport | null,
 ): string {
   assertValidExportPrivacyProfile(profile)
   const validated = validateBatchExportResults(results)
@@ -1005,7 +1021,109 @@ export function exportBatchJSON(
     counts,
     results: clean,
   }
+  if (preflight) {
+    report.preflight = {
+      totalFiles: preflight.totalFiles,
+      totalBytes: preflight.totalBytes,
+      validCount: preflight.validCount,
+      duplicateCount: preflight.duplicateCount,
+      unsupportedCount: preflight.unsupportedCount,
+      oversizedCount: preflight.oversizedCount,
+      canProceed: preflight.canProceed,
+      hasIssues: preflight.hasIssues,
+    }
+  }
   return JSON.stringify(report, null, 2)
+}
+
+/**
+ * Export a preflight report as JSON. The owner-only profile keeps filenames and
+ * reasons; the public profile keeps only input indexes, sizes and non-filename
+ * details, since reasons and `duplicateOf` embed raw filenames.
+ */
+export function exportPreflightReportJSON(
+  report: BatchPreflightReport,
+  profile: ExportPrivacyProfile = DEFAULT_EXPORT_PRIVACY_PROFILE,
+): string {
+  assertValidExportPrivacyProfile(profile)
+  const isPublic = profile === 'public'
+  const exportData = {
+    protocol: 'harpocrates-preflight-report',
+    version: 1,
+    privacyProfile: profile,
+    exportedAt: report.completedAt || new Date().toISOString(),
+    totalFiles: report.totalFiles,
+    totalBytes: report.totalBytes,
+    validCount: report.validCount,
+    duplicateCount: report.duplicateCount,
+    unsupportedCount: report.unsupportedCount,
+    oversizedCount: report.oversizedCount,
+    canProceed: report.canProceed,
+    hasIssues: report.hasIssues,
+    duplicates: isPublic
+      ? report.duplicates.map(({ index, fileSizeBytes }) => ({ index, fileSizeBytes }))
+      : report.duplicates,
+    unsupported: isPublic
+      ? report.unsupported.map(({ index, fileSizeBytes, mimeType }) => ({ index, fileSizeBytes, mimeType }))
+      : report.unsupported,
+    oversized: isPublic
+      ? report.oversized.map(({ index, fileSizeBytes, maxAllowedBytes }) => ({ index, fileSizeBytes, maxAllowedBytes }))
+      : report.oversized,
+  }
+  return JSON.stringify(exportData, null, 2)
+}
+
+/**
+ * Export preflight issues as CSV with formula-injection escaping on every text
+ * column. The public profile omits the filename-bearing columns.
+ */
+export function exportPreflightReportCSV(
+  report: BatchPreflightReport,
+  profile: ExportPrivacyProfile = DEFAULT_EXPORT_PRIVACY_PROFILE,
+): string {
+  assertValidExportPrivacyProfile(profile)
+  const issues = [
+    ...report.duplicates.map((item) => ({
+      category: 'Duplicate Input',
+      item,
+      details: `Duplicate of ${item.duplicateOf}`,
+      publicDetails: '',
+    })),
+    ...report.unsupported.map((item) => ({
+      category: 'Unsupported Format',
+      item,
+      details: `Type: ${item.mimeType || 'unknown'} | Ext: ${item.extension || 'none'}`,
+      publicDetails: `Type: ${item.mimeType || 'unknown'}`,
+    })),
+    ...report.oversized.map((item) => ({
+      category: 'Oversized',
+      item,
+      details: `Limit: ${item.maxAllowedBytes} bytes`,
+      publicDetails: `Limit: ${item.maxAllowedBytes} bytes`,
+    })),
+  ]
+
+  if (profile === 'public') {
+    const headers = ['Category', 'Size (Bytes)', 'Details', 'Input Index']
+    const rows = issues.map(({ category, item, publicDetails }) => [
+      escapeCSV(category),
+      String(item.fileSizeBytes),
+      escapeCSV(publicDetails),
+      String(item.index),
+    ])
+    return [headers.join(','), ...rows.map((r) => r.join(','))].join('\n')
+  }
+
+  const headers = ['Category', 'File Name', 'Size (Bytes)', 'Details', 'Reason', 'Input Index']
+  const rows = issues.map(({ category, item, details }) => [
+    escapeCSV(category),
+    escapeCSV(item.fileName),
+    String(item.fileSizeBytes),
+    escapeCSV(details),
+    escapeCSV(item.reason),
+    String(item.index),
+  ])
+  return [headers.join(','), ...rows.map((r) => r.join(','))].join('\n')
 }
 
 /**
