@@ -309,11 +309,15 @@ get_storage_schema_version
 upgrade_storage
 propose_admin
 propose_admin_with_expiry
+propose_admin_with_revision
 cancel_admin_transfer
 accept_admin
+accept_admin_with_revision
 get_admin
 get_pending_admin
 get_role_invitation
+get_role_revision
+get_authority_revision
 get_schema_version
 is_admin
 is_issuer
@@ -405,8 +409,18 @@ Admin control uses a two-step transfer:
 
 1. The current admin calls `propose_admin` (no expiry) or
    `propose_admin_with_expiry` (bounded by `MAX_ROLE_INVITATION_TTL_SECS`),
-   which creates or replaces the pending admin proposal.
-2. The pending admin calls `accept_admin` before expiry to complete the transfer.
+   which queues the pending admin nominee for the current authority revision.
+   If the same nominee already holds the active invitation, it is preserved
+   without side effects (its expiry is unchanged). If a different nominee holds
+   an active invitation for the same revision, the call is rejected with
+   `RoleConflict` (`#93`); the admin must call `cancel_admin_transfer` first to
+   replace it. An expired invitation can be replaced directly. Callers may use
+   `propose_admin_with_revision` to pass an expected authority revision.
+2. The pending admin calls `accept_admin` (or `accept_admin_with_revision`)
+   before expiry to complete the transfer. The contract verifies that the queued
+   proposal matches the current authority revision before accepting intent;
+   acceptance advances the monotonic authority revision (`get_role_revision`,
+   aliased as `get_authority_revision`).
 
 Callers can inspect the invitation's lifecycle state (`Nonexistent`, `Active`,
 or `Expired`) and `expires_at` timestamp via `get_role_invitation` without
@@ -432,7 +446,7 @@ Registry administration and Tier 3 issuance are disjoint roles. The admin can
 manage protocol state, credential roots, verifiers, proofs, and the issuer
 allowlist, but an active admin address cannot be granted issuer authority.
 An active issuer cannot be proposed or accepted as admin. Both rejected paths
-return the stable, privacy-safe `RoleConflict` contract error (`#53`); no media,
+return the stable, privacy-safe `RoleConflict` contract error (`#93`); no media,
 metadata, witness, proof, or key material is included.
 
 `is_admin(address)` and `is_issuer(address)` expose the effective role without

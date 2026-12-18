@@ -142,7 +142,7 @@ call can succeed.
 | 90 | `InvalidCursor` | malformed | no | The pagination cursor is malformed, out of range, or bound to a different query scope. |
 | 91 | `ListLimitExceeded` | oversized | no | The `limit` supplied to a paginated list method is zero or exceeds its maximum page cap. |
 | 92 | `ExpiredCredentialRoot` | expired | no | The credential root has expired and can no longer anchor new proofs. |
-| 93 | `RoleConflict` | conflict | no | Admin and active issuer roles are mutually exclusive for the same address. |
+| 93 | `RoleConflict` | conflict | no | Admin and active issuer roles are mutually exclusive for the same address, or a role transition conflicts with one already queued for the same authority revision or with a stale expected authority revision. |
 | 94 | `InvalidInclusionProof` | malformed | no | The Tier 2 source batch Merkle inclusion proof failed validation. |
 | 95 | `IssuerQuotaExhausted` | resource | yes | The key reached `max_registrations` in the current ledger-time window bucket; retry after rollover. |
 | 96 | `LineageDepthMismatch` | malformed | no | The caller-supplied lineage depth does not match the depth derived from its parents. |

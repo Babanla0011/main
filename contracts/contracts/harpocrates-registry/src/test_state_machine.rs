@@ -1225,9 +1225,17 @@ fn apply_command(fixture: &Fixture, model: &mut Model, command: Command) -> Chec
                 {
                     Err(RegistryError::RoleConflict)
                 } else {
-                    Ok(())
+                    match model.pending_admin {
+                        // A different nominee is already queued for this revision.
+                        Some(existing) if existing != pending_admin => {
+                            Err(RegistryError::RoleConflict)
+                        }
+                        _ => Ok(()),
+                    }
                 }
             });
+            // Re-proposing the queued nominee is preserved without a new event.
+            let already_queued = model.pending_admin == Some(pending_admin);
 
             let mut call_args = args(fixture);
             call_args.push_back(fixture.actor(admin).into_val(&fixture.env));
@@ -1238,7 +1246,7 @@ fn apply_command(fixture: &Fixture, model: &mut Model, command: Command) -> Chec
                 expected,
                 "propose_admin",
             )?;
-            if expected.is_ok() {
+            if expected.is_ok() && !already_queued {
                 model.pending_admin = Some(pending_admin);
                 1
             } else {

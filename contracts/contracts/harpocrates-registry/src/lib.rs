@@ -2240,6 +2240,10 @@ pub enum DataKey {
     SealSigners(BytesN<32>),
     /// Tracks whether explicit `finalize_seal` has completed for a proof (#124).
     SealExplicitFinalized(BytesN<32>),
+    /// Active authority/role configuration revision.
+    RoleRevision,
+    /// Pending admin transition queued revision.
+    PendingAdminRevision,
 }
 
 #[contracterror]
@@ -2398,7 +2402,9 @@ pub enum RegistryError {
     ListLimitExceeded = 91,
     /// The credential root has expired and can no longer anchor new proofs.
     ExpiredCredentialRoot = 92,
-    /// Admin and active issuer roles are mutually exclusive for the same address.
+    /// Admin and active issuer roles are mutually exclusive for the same address, or a
+    /// role transition conflicts with one already queued for the same authority revision
+    /// or with a stale expected authority revision.
     RoleConflict = 93,
     /// The Tier 2 source batch Merkle inclusion proof failed validation.
     InvalidInclusionProof = 94,
@@ -2528,6 +2534,9 @@ impl HarpocratesRegistry {
             Some(admin.clone()),
             None,
         );
+        env.storage()
+            .persistent()
+            .set(&DataKey::RoleRevision, &1u32);
     }
 
     /// Return the persistent storage schema version.
@@ -2710,12 +2719,21 @@ impl HarpocratesRegistry {
         require_admin(&env, &admin);
         require_admin_role_available(&env, &pending_admin);
 
+        let current_revision = Self::get_role_revision(env.clone());
+
+        if admin_proposal_already_queued(&env, &pending_admin, current_revision) {
+            return;
+        }
+
         env.storage()
             .persistent()
             .set(&DataKey::PendingAdmin, &pending_admin);
         env.storage()
             .persistent()
             .remove(&DataKey::PendingAdminExpiry);
+        env.storage()
+            .persistent()
+            .set(&DataKey::PendingAdminRevision, &current_revision);
         AdminProposed {
             pending_admin: pending_admin.clone(),
             current_admin: admin.clone(),
@@ -2753,12 +2771,20 @@ impl HarpocratesRegistry {
             .checked_add(duration_secs)
             .unwrap_or_else(|| panic_with_error!(&env, RegistryError::InvalidRoleInvitationExpiry));
 
+        let current_revision = Self::get_role_revision(env.clone());
+        if admin_proposal_already_queued(&env, &pending_admin, current_revision) {
+            return;
+        }
+
         env.storage()
             .persistent()
             .set(&DataKey::PendingAdmin, &pending_admin);
         env.storage()
             .persistent()
             .set(&DataKey::PendingAdminExpiry, &expires_at);
+        env.storage()
+            .persistent()
+            .set(&DataKey::PendingAdminRevision, &current_revision);
         AdminProposed {
             pending_admin: pending_admin.clone(),
             current_admin: admin.clone(),
@@ -2772,6 +2798,19 @@ impl HarpocratesRegistry {
             Some(admin),
             None,
         );
+    }
+
+    pub fn propose_admin_with_revision(
+        env: Env,
+        admin: Address,
+        pending_admin: Address,
+        expected_revision: u32,
+    ) {
+        let current_revision = Self::get_role_revision(env.clone());
+        if expected_revision != current_revision {
+            panic_with_error!(&env, RegistryError::RoleConflict);
+        }
+        Self::propose_admin(env, admin, pending_admin);
     }
 
     /// Return the current admin address, if initialized.
@@ -2825,6 +2864,19 @@ impl HarpocratesRegistry {
         }
     }
 
+    /// Return the active authority/role configuration revision.
+    pub fn get_role_revision(env: Env) -> u32 {
+        env.storage()
+            .persistent()
+            .get(&DataKey::RoleRevision)
+            .unwrap_or(1u32)
+    }
+
+    /// Alias for get_role_revision.
+    pub fn get_authority_revision(env: Env) -> u32 {
+        Self::get_role_revision(env)
+    }
+
     pub fn cancel_admin_transfer(env: Env, admin: Address) {
         require_admin(&env, &admin);
 
@@ -2837,6 +2889,9 @@ impl HarpocratesRegistry {
         env.storage()
             .persistent()
             .remove(&DataKey::PendingAdminExpiry);
+        env.storage()
+            .persistent()
+            .remove(&DataKey::PendingAdminRevision);
         AdminTransferCancelled {
             pending_admin: pending_admin.clone(),
             current_admin: admin.clone(),
@@ -2873,6 +2928,16 @@ impl HarpocratesRegistry {
         }
         require_admin_role_available(&env, &pending_admin);
 
+        let current_revision = Self::get_role_revision(env.clone());
+        let queued_revision: u32 = env
+            .storage()
+            .persistent()
+            .get(&DataKey::PendingAdminRevision)
+            .unwrap_or(current_revision);
+        if queued_revision != current_revision {
+            panic_with_error!(&env, RegistryError::RoleConflict);
+        }
+
         let previous_admin: Address = env
             .storage()
             .persistent()
@@ -2885,6 +2950,15 @@ impl HarpocratesRegistry {
         env.storage()
             .persistent()
             .remove(&DataKey::PendingAdminExpiry);
+        env.storage()
+            .persistent()
+            .remove(&DataKey::PendingAdminRevision);
+
+        let next_revision = current_revision.saturating_add(1);
+        env.storage()
+            .persistent()
+            .set(&DataKey::RoleRevision, &next_revision);
+
         AdminAccepted {
             new_admin: pending_admin.clone(),
             previous_admin: previous_admin.clone(),
@@ -2906,6 +2980,18 @@ impl HarpocratesRegistry {
             Some(pending_admin.clone()),
             None,
         );
+    }
+
+    pub fn accept_admin_with_revision(
+        env: Env,
+        pending_admin: Address,
+        expected_revision: u32,
+    ) {
+        let current_revision = Self::get_role_revision(env.clone());
+        if expected_revision != current_revision {
+            panic_with_error!(&env, RegistryError::RoleConflict);
+        }
+        Self::accept_admin(env, pending_admin);
     }
 
     pub fn add_issuer(env: Env, admin: Address, issuer: Address, metadata_hash: BytesN<32>) {
@@ -8552,6 +8638,28 @@ fn require_issuer_role_available(env: &Env, issuer: &Address) {
 /// Reject transferring admin authority to an address with active issuer
 /// authority. Revoked issuer records remain safe to transfer into and preserve
 /// the historical metadata returned by `get_issuer`.
+/// Returns `true` when `pending_admin` already holds the active invitation, so a
+/// re-proposal is preserved without side effects. Panics with `RoleConflict` when
+/// a different active nominee is queued for the current authority revision. An
+/// expired invitation can no longer be accepted and is treated as replaceable.
+fn admin_proposal_already_queued(env: &Env, pending_admin: &Address, current_revision: u32) -> bool {
+    let Some(existing) = HarpocratesRegistry::get_pending_admin(env.clone()) else {
+        return false;
+    };
+    if existing == *pending_admin {
+        return true;
+    }
+    let queued_revision: u32 = env
+        .storage()
+        .persistent()
+        .get(&DataKey::PendingAdminRevision)
+        .unwrap_or(current_revision);
+    if queued_revision == current_revision {
+        panic_with_error!(env, RegistryError::RoleConflict);
+    }
+    false
+}
+
 fn require_admin_role_available(env: &Env, candidate: &Address) {
     require_issuer_role_available(env, candidate);
     let issuer_record: Option<IssuerRecord> = env
