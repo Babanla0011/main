@@ -57,6 +57,16 @@ from chain_indexer import (
 )
 
 
+
+@pytest.fixture(autouse=True)
+def _reset_in_memory_indexer_state():
+    """Checkpoint manifests persisted by one poll must not leak into the next test."""
+    import db
+
+    db._INDEXER_STATE.clear()
+    yield
+    db._INDEXER_STATE.clear()
+
 # ---------------------------------------------------------------------------
 # Test Fixtures & Helpers
 # ---------------------------------------------------------------------------
@@ -483,7 +493,7 @@ def test_poll_retries_partial_database_write_from_last_cursor():
     )
     assert summary["duplicates"] == 1
     assert summary["indexed"] == 1
-    save_cursor.assert_called_once_with(cursor="cursor-after", ledger=None)
+    save_cursor.assert_called_once_with(indexer_id="soroban_events", cursor="cursor-after", ledger=None)
 
 
 # ---------------------------------------------------------------------------
