@@ -50,10 +50,25 @@ if not LOGGER.handlers:
 LOGGER.setLevel(logging.INFO)
 
 MAX_RECONCILE_BATCH = 50
+MAX_TIMELINE_ENTRIES = 100
 DEFAULT_MIN_CONFIRMATIONS = 1
 
 # Retryable operational code returned when the chain dependency is unavailable.
 RPC_UNAVAILABLE_CODE = "rpc_unavailable"
+
+# Canonical outcome classes exposed in the reconciliation timeline.
+OUTCOME_SUBMITTED = "submitted"
+OUTCOME_CONFIRMED = "confirmed"
+OUTCOME_REJECTED = "rejected"
+OUTCOME_UNKNOWN = "unknown"
+
+_STATUS_TO_OUTCOME = {
+    "pending": OUTCOME_SUBMITTED,
+    "confirmed": OUTCOME_CONFIRMED,
+    "failed": OUTCOME_REJECTED,
+    "missing": OUTCOME_UNKNOWN,
+    "error": OUTCOME_UNKNOWN,
+}
 
 
 def _env_int(name: str, default: int) -> int:
@@ -87,6 +102,13 @@ def clamp_reconcile_limit(limit: object) -> int:
     return min(parsed, MAX_RECONCILE_BATCH)
 
 
+def classify_outcome(status: str | None) -> str:
+    """Map an internal tx status onto the canonical outcome vocabulary."""
+    if status is None:
+        return OUTCOME_UNKNOWN
+    return _STATUS_TO_OUTCOME.get(status, OUTCOME_UNKNOWN)
+
+
 def _result_payload(
     *,
     tx_hash: str,
@@ -100,6 +122,7 @@ def _result_payload(
         "txHash": tx_hash,
         "previousStatus": previous_status,
         "status": verification.status,
+        "outcome": classify_outcome(verification.status),
         "updated": updated,
         "reason": verification.reason,
         "confirmations": verification.confirmations,
@@ -111,6 +134,63 @@ def _result_payload(
     if event_id is not None:
         payload["eventId"] = event_id
     return payload
+
+
+def build_reconciliation_timeline(
+    observations: list[dict[str, Any]],
+    *,
+    limit: int = MAX_TIMELINE_ENTRIES,
+) -> dict[str, Any]:
+    """Return a bounded, authorized-requester view of reconciliation history.
+
+    Each observation is a reconciliation result payload (see
+    ``_result_payload``). Only outcome classes, status transitions, and
+    confirmation/ledger metadata are surfaced; no media, envelopes, witness
+    values or credentials are ever included.
+    """
+    if limit < 1:
+        raise ValueError("limit must be a positive integer")
+    bounded_limit = min(int(limit), MAX_TIMELINE_ENTRIES)
+
+    entries: list[dict[str, Any]] = []
+    transitions: list[dict[str, Any]] = []
+    previous_outcome: str | None = None
+
+    for index, obs in enumerate(observations):
+        if not isinstance(obs, dict):
+            continue
+        outcome = classify_outcome(obs.get("status"))
+        entry = {
+            "index": index,
+            "outcome": outcome,
+            "status": obs.get("status"),
+            "reason": obs.get("reason"),
+            "confirmations": obs.get("confirmations"),
+            "ledger": obs.get("ledger"),
+            "updated": bool(obs.get("updated")),
+        }
+        entries.append(entry)
+        if previous_outcome is not None and previous_outcome != outcome:
+            transitions.append(
+                {
+                    "fromOutcome": previous_outcome,
+                    "toOutcome": outcome,
+                    "atIndex": index,
+                }
+            )
+        previous_outcome = outcome
+
+    truncated = len(entries) > bounded_limit
+    entries = entries[-bounded_limit:]
+
+    return {
+        "ok": True,
+        "observations": entries,
+        "transitions": transitions,
+        "currentOutcome": previous_outcome,
+        "truncated": truncated,
+        "limit": bounded_limit,
+    }
 
 
 def reconcile_registration(
