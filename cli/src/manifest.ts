@@ -96,6 +96,10 @@ export function createProofManifest(input: ManifestInput): ProofManifest {
   if (input.scopeName) manifest.scopeName = input.scopeName
   if (input.selectiveDisclosure) manifest.selectiveDisclosure = input.selectiveDisclosure
   if (input.extensions && Object.keys(input.extensions).length > 0) {
+    // Same fail-closed rule as parseManifest: only namespaced optional `x-` members.
+    if (Object.keys(input.extensions).some((key) => !EXTENSION_KEY.test(key))) {
+      throw new Error('manifest contains unsupported extension')
+    }
     manifest.extensions = sortKeys(input.extensions)
   }
   return manifest
