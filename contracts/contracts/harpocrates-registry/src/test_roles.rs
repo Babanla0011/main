@@ -1378,7 +1378,10 @@ fn rejected_conflicting_transition_has_bounded_budget() {
 
     env.cost_estimate().budget().reset_unlimited();
     let result = client.try_propose_admin(&admin, &candidate_b);
-    assert!(result.is_err(), "expected RoleConflict for conflicting transition");
+    assert!(
+        result.is_err(),
+        "expected RoleConflict for conflicting transition"
+    );
 
     let budget = env.cost_estimate().budget();
     assert!(budget.cpu_instruction_cost() <= MAX_CPU_ROLE_CONFLICT);

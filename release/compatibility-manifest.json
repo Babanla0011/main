@@ -88,7 +88,7 @@
     {
       "component": "circuit",
       "path": "zk/noir/silent_witness/src/main.nr",
-      "sha256": "dc265cdaf1c84b7b05790b7c517202299af3c62c3617a36c76b391e4f2dad5d9"
+      "sha256": "69530aeda5ea348b05e41b63275deb50bc5f51c990ba564f23bca9db8ca8c704"
     },
     {
       "component": "verifier",
@@ -98,7 +98,7 @@
     {
       "component": "registry",
       "path": "contracts/contracts/harpocrates-registry/src/lib.rs",
-      "sha256": "83b3c21e923667b5faa153a16ecb29dfd1fb7fa6c05de94f5ec7d51869c75aac"
+      "sha256": "909af92cc2ed9d77512277fcb62a33f529c43ff7d0ccc278805169e500548cf4"
     },
     {
       "component": "registry",

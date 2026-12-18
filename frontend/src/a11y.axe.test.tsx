@@ -73,6 +73,10 @@ vi.mock('./batchVerifier', async (importOriginal) => {
   class DoubledBatchVerifier {
     updateConfig(): void {}
 
+    runPreflight(files: File[]) {
+      return actual.runBatchPreflight(files)
+    }
+
     cancel(): void {}
 
     async runBatch(

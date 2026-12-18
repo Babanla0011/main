@@ -369,7 +369,7 @@ fn test_nullifier_from_different_video() {
 // Negative - domain tag mismatch (NEW: domain separation tests)
 // ============================================================
 
-// Zero domain_tag — never equals the expected Pedersen hash.
+// Zero domain_tag - never equals the expected Pedersen hash.
 #[test(should_fail_with = "unsupported")]
 fn test_zero_domain_tag_rejected() {
     let cs: Field = 12345;
@@ -612,7 +612,7 @@ fn test_circuit_version_mismatch_precedes_constraint_failure() {
 }
 
 // ============================================================
-// Positive — nullifier collision boundaries
+// Positive - nullifier collision boundaries
 // ============================================================
 
 // Adjacent secrets must not collapse to the same field element. This catches
