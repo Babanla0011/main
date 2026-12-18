@@ -273,3 +273,18 @@ Evidence Studio exposes backend upload admission and queue limits, mapping backe
   - Admission rejections (queue / capacity overloads) are treated as transient and retryable, rendering the `.admission-queue-banner`.
   - Invalid evidence rejections (e.g., 400 Bad Request, 413 Payload Too Large, 415 Unsupported Media Type, or payload integrity mismatches) are distinct failure states representing malformed inputs or integrity violations, rendering the `.invalid-evidence-banner` without falsely attributing capacity limits.
 
+## Verification Timeline Observations
+
+The verification portal (`src/views/VerifyView.tsx`, `src/components/VerificationTimeline.tsx`,
+and `src/services/verificationFlow.ts`) extends the 5-stage verification timeline
+with observation provenance without replacing the stage model:
+
+- **Observation source & ledger bounds**: Each stage labels its source
+  (`Local browser`, `Backend (NeonDB)`, or `Soroban Registry`) and displays
+  observed Stellar ledger sequence bounds and on-chain expiry bounds when
+  available (`evaluateVerificationObservations`, `formatLedgerBounds`).
+- **Stale evidence vs. source disagreements**: The timeline distinguishes
+  **Stale evidence** (expired Soroban ledger bounds or backend observations
+  older than `DEFAULT_OBSERVATION_STALE_MS`) from **Source disagreement**
+  (contradictory identity tiers, mismatched video hashes, revoked on-chain
+  records vs. active backend events, or metadata envelope mismatches).
