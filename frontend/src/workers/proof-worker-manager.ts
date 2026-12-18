@@ -9,6 +9,8 @@ import {
   type WorkerOwnershipToken,
   type WorkerProtocolVersionCheckResult,
   type WorkerStatus,
+  type WorkerTeardownOptions,
+  type WorkerTeardownResult,
 } from './proof.worker.types';
 import { ProofWorkerLogger } from './proof-worker-logger';
 import { validateCSPPolicy, isOriginAllowed, createCSPHeaders } from './csp-policy';
@@ -443,9 +445,12 @@ export function createProtocolMismatchResponse(
   };
 }
 
+/** Default bounded wait (ms) for an explicit worker `teardown_ack` after cancellation. */
+export const DEFAULT_TEARDOWN_TIMEOUT_MS = 2000;
+
 /**
- * Coordinates browser proof worker lifecycle, CSP validation, and single-owner
- * operation generation tracking.
+ * Coordinates browser proof worker lifecycle, CSP validation, single-owner
+ * operation generation tracking, and bounded teardown acknowledgement.
  *
  * Single ownership protocol:
  * - At most one active operation may hold ownership via `acquireOwnership()`.
@@ -455,6 +460,14 @@ export function createProtocolMismatchResponse(
  *   through `handleWorkerMessage()` / `dispatchWorkerMessage()`, which check the
  *   protocol version and then fail closed on any message belonging to a
  *   cancelled, replaced, or unowned generation.
+ *
+ * Explicit teardown acknowledgement protocol:
+ * - `cancelAndTeardown()` cancels the active generation, posts a `cancel`
+ *   message to the worker, and waits up to a bounded `timeoutMs` interval for
+ *   a matching `teardown_ack` response (routed through the same ownership path).
+ * - If acknowledged in time, teardown resolves with `status: 'confirmed'`.
+ * - If the bounded interval expires without acknowledgement, the worker is
+ *   forcibly terminated and teardown resolves with `status: 'forced'`.
  */
 export class ProofWorkerManager {
   // Preserve the currently active proof result to avoid losing state on unexpected messages
@@ -466,6 +479,11 @@ export class ProofWorkerManager {
   private progressHandlers: Map<string, (response: ProofWorkerResponse) => void> = new Map();
   private operationGenerations: Map<string, number> = new Map();
   private cancelledGenerations: Set<number> = new Set();
+  private pendingTeardowns: Map<
+    string,
+    { generation: number; settle: (confirmed: boolean) => void }
+  > = new Map();
+  private lastTeardownResult: WorkerTeardownResult | null = null;
   private generation = 0;
   private activeOwner: WorkerOwnershipToken | null = null;
   private isInitialized = false;
@@ -604,6 +622,7 @@ export class ProofWorkerManager {
   private checkMessageOwnership(
     id: string | undefined,
     receivedGeneration: number | undefined,
+    type?: unknown,
   ): WorkerMessageDispatchResult {
     const reject = (
       reason: 'stale_generation' | 'cancelled' | 'unowned_operation' | 'not_initialized',
@@ -611,6 +630,18 @@ export class ProofWorkerManager {
     ): WorkerMessageDispatchResult => ({ accepted: false, reason, expectedGeneration, receivedGeneration });
 
     if (!this.isInitialized) return reject('not_initialized', this.generation);
+
+    if (type === 'teardown_ack') {
+      // A teardown ack must answer a pending cancelAndTeardown() request, carry its
+      // generation, and that generation must still be the current one: an ack from an
+      // older epoch (or a replaced worker) can never confirm the current worker's teardown.
+      const pending = id ? this.pendingTeardowns.get(id) : undefined;
+      if (id === undefined || !pending) return reject('unowned_operation', this.generation);
+      if (receivedGeneration !== pending.generation || pending.generation !== this.generation) {
+        return reject('stale_generation', pending.generation);
+      }
+      return { accepted: true, generation: pending.generation, operationId: id };
+    }
 
     if (receivedGeneration !== undefined && this.cancelledGenerations.has(receivedGeneration)) {
       return reject('cancelled', this.generation);
@@ -774,7 +805,8 @@ export class ProofWorkerManager {
       candidate ? candidate.protocolVersion : undefined,
       this.protocolVersion
     );
-    const ownership = this.checkMessageOwnership(id, receivedGeneration);
+    const ownership = this.checkMessageOwnership(id, receivedGeneration, candidate?.type);
+    const isTeardownAck = candidate?.type === 'teardown_ack';
 
     if (!check.compatible) {
       logger.warn('Rejected incompatible worker protocol version', {
@@ -783,7 +815,8 @@ export class ProofWorkerManager {
         reloadRequired: true,
       });
       const mismatchResponse = createProtocolMismatchResponse(check, id);
-      if (ownership.accepted) {
+      // An incompatible teardown ack never confirms teardown; the request falls back to forced termination.
+      if (ownership.accepted && !isTeardownAck) {
         this.messageHandlers.get(ownership.operationId)?.(mismatchResponse);
         this.finishOwnedOperation(ownership.operationId);
       }
@@ -805,6 +838,12 @@ export class ProofWorkerManager {
         expectedGeneration: ownership.expectedGeneration,
         receivedGeneration: ownership.receivedGeneration,
       });
+      return { response, dispatch: ownership };
+    }
+
+    if (isTeardownAck) {
+      // Teardown acks carry no operation buffers and never touch memory accounting.
+      this.settleTeardown(ownership.operationId);
       return { response, dispatch: ownership };
     }
 
@@ -869,6 +908,134 @@ export class ProofWorkerManager {
     return Object.freeze(
       Array.from(this.operationMemory.values(), (accountant) => accountant.snapshot())
     );
+  }
+
+  /**
+   * Returns a copy of the most recent teardown result, or null if no
+   * `cancelAndTeardown()` has completed yet.
+   */
+  getLastTeardownResult(): WorkerTeardownResult | null {
+    return this.lastTeardownResult ? { ...this.lastTeardownResult } : null;
+  }
+
+  /**
+   * Records an explicit worker teardown acknowledgement for a pending
+   * `cancelAndTeardown()` request. Uses the same ownership/generation check as
+   * worker messages: fails closed for an unknown `cancelId`, a missing or
+   * mismatched `generation`, or a teardown superseded by a newer generation.
+   */
+  acknowledgeTeardown(cancelId: string, generation: number): boolean {
+    if (!this.checkMessageOwnership(cancelId, generation, 'teardown_ack').accepted) {
+      return false;
+    }
+    return this.settleTeardown(cancelId);
+  }
+
+  private settleTeardown(cancelId: string): boolean {
+    const pending = this.pendingTeardowns.get(cancelId);
+    if (!pending) return false;
+    this.pendingTeardowns.delete(cancelId);
+    pending.settle(true);
+    return true;
+  }
+
+  /**
+   * Cancels the active operation, posts a `cancel` message to the worker, and
+   * waits up to a bounded interval (`timeoutMs`) for an explicit `teardown_ack`.
+   *
+   * - If acknowledged before the interval elapses, resolves with
+   *   `status: 'confirmed'` (`confirmed: true, forced: false`).
+   * - If the bounded interval elapses without acknowledgement, forcibly
+   *   terminates the worker and resolves with `status: 'forced'`
+   *   (`confirmed: false, forced: true`).
+   */
+  async cancelAndTeardown(options?: WorkerTeardownOptions): Promise<WorkerTeardownResult> {
+    if (!this.isInitialized) {
+      throw new Error('Worker manager not initialized');
+    }
+
+    const timeoutMs = options?.timeoutMs ?? DEFAULT_TEARDOWN_TIMEOUT_MS;
+    if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) {
+      throw new Error('Invalid teardown timeoutMs: must be a positive finite number');
+    }
+
+    const cancelId = `cancel_${Date.now()}_${Math.random().toString(36).slice(2, 11)}`;
+
+    if (this.activeOwner !== null) {
+      this.cancelledGenerations.add(this.activeOwner.generation);
+      this.activeOwner = null;
+      this.generation += 1;
+    } else if (this.operationGenerations.size > 0 || this.generation > 0) {
+      this.cancelledGenerations.add(this.generation);
+      this.generation += 1;
+    }
+
+    const teardownGeneration = this.generation;
+    const message: ProofWorkerMessage = {
+      protocolVersion: this.protocolVersion,
+      type: 'cancel',
+      id: cancelId,
+      generation: teardownGeneration,
+    };
+
+    logger.info('Sending cancel message and awaiting teardown ack', {
+      id: cancelId,
+      generation: teardownGeneration,
+      timeoutMs,
+    });
+    this.worker?.postMessage(message);
+
+    const confirmed = await new Promise<boolean>((resolve) => {
+      let settled = false;
+      const settle = (wasConfirmed: boolean) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        this.pendingTeardowns.delete(cancelId);
+        resolve(wasConfirmed);
+      };
+
+      const timer = setTimeout(() => {
+        settle(false);
+      }, timeoutMs);
+
+      this.pendingTeardowns.set(cancelId, {
+        generation: teardownGeneration,
+        settle,
+      });
+    });
+
+    if (!confirmed && this.worker) {
+      this.worker.terminate();
+      this.worker = null;
+    }
+
+    const result: WorkerTeardownResult = {
+      status: confirmed ? 'confirmed' : 'forced',
+      confirmed,
+      forced: !confirmed,
+      generation: teardownGeneration,
+      cancelId,
+      timeoutMs,
+    };
+    this.lastTeardownResult = result;
+
+    if (confirmed) {
+      logger.info('Worker teardown confirmed', {
+        id: cancelId,
+        generation: teardownGeneration,
+        status: result.status,
+      });
+    } else {
+      logger.warn('Worker teardown timed out; forced termination', {
+        id: cancelId,
+        generation: teardownGeneration,
+        status: result.status,
+        timeoutMs,
+      });
+    }
+
+    return { ...result };
   }
 
   getStatus(): WorkerStatus {
@@ -947,6 +1114,10 @@ export class ProofWorkerManager {
   }
 
   destroy(): void {
+    for (const pending of this.pendingTeardowns.values()) {
+      pending.settle(false);
+    }
+    this.pendingTeardowns.clear();
     this.bufferLedger.clear();
     if (this.worker) {
       this.worker.terminate();
