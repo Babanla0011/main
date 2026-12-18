@@ -433,9 +433,15 @@ def test_record_tenant_ref_sql_parameters_and_idempotent_ref_count(
     evidence_storage.record_tenant_ref(tenant_id, content_hash)
 
     assert fake_db.commits == 2
-    assert len(fake_db.executed) == 2
+    # Each call first locks the blob row (#1603) so collection cannot race the reference.
+    assert len(fake_db.executed) == 4
+    locks = fake_db.executed[0::2]
+    inserts = fake_db.executed[1::2]
+    for sql, params in locks:
+        assert " ".join(sql.lower().split()) == "select 1 from blobs where content_hash = %s for update"
+        assert params == (content_hash,)
 
-    for sql, params in fake_db.executed:
+    for sql, params in inserts:
         normalized_sql = " ".join(sql.lower().split())
         assert "insert into tenant_blob_refs (tenant_id, content_hash, ref_count)" in normalized_sql
         assert "values (%s, %s, 1)" in normalized_sql
