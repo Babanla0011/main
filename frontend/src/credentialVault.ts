@@ -1,5 +1,12 @@
 import type { SeedPair } from './seedVault'
-import { VaultStorageError, classifyErrorCode, type SafeStorageLike, type VaultErrorCode } from './safeStorage'
+import {
+  VaultStorageError,
+  classifyErrorCode,
+  createIsolatedStateContainer,
+  createSafeStorage,
+  type SafeStorageLike,
+  type VaultErrorCode,
+} from './safeStorage'
 
 export { VaultStorageError }
 
@@ -117,6 +124,8 @@ export interface VaultMigrationResult {
   fromVersion: number
   toVersion: number
 }
+
+export type VaultStorage = SafeStorageLike
 
 export interface CredentialVaultOptions {
   inactivityTimeoutMs?: number
@@ -539,14 +548,20 @@ export class CredentialVault {
   private inactivityTimeoutMs: number
   private storage: SafeStorageLike
 
-  constructor(optionsOrTimeout: number | CredentialVaultOptions = DEFAULT_TIMEOUT_MS) {
+  constructor(
+    optionsOrTimeout: number | CredentialVaultOptions = DEFAULT_TIMEOUT_MS,
+    storage?: VaultStorage
+  ) {
     if (typeof optionsOrTimeout === 'number') {
       this.inactivityTimeoutMs = optionsOrTimeout
-      this.storage = browserLocalStorage
+      this.storage = storage ?? browserLocalStorage
     } else {
       this.inactivityTimeoutMs = optionsOrTimeout.inactivityTimeoutMs ?? DEFAULT_TIMEOUT_MS
-      this.storage = optionsOrTimeout.storage ?? browserLocalStorage
+      this.storage = optionsOrTimeout.storage ?? storage ?? browserLocalStorage
     }
+    // Only the live browser vault takes part in cross-tab locking; isolated
+    // (rehearsal or injected) vaults must never lock the user's other tabs.
+    if (this.storage !== browserLocalStorage) return
     // shortcut: listeners are never removed; fine for the app's long-lived vault instances.
     getVaultLockChannel()?.addEventListener('message', (event: MessageEvent) => {
       // Lock locally without rebroadcasting, so tabs never loop.
@@ -584,6 +599,10 @@ export class CredentialVault {
       throw new VaultStorageError('VAULT_EMPTY', operation, { message: 'Vault is empty' })
     }
     return stored
+  }
+
+  getStorage(): VaultStorage {
+    return this.storage
   }
 
   isLocked(): boolean {
@@ -673,6 +692,30 @@ export class CredentialVault {
     }
   }
 
+  /** Return the stored, validated encrypted envelope. Throws when the vault is empty. */
+  exportVault(): VaultEnvelope {
+    return parseVaultEnvelope(this.readRequired('exportVault'))
+  }
+
+  /**
+   * Replace the stored envelope with a validated encrypted envelope and lock.
+   * Size and format bounds are enforced before anything is written.
+   */
+  importVault(envelopeOrJson: VaultEnvelope | string): void {
+    const envelope =
+      typeof envelopeOrJson === 'string'
+        ? parseVaultEnvelope(envelopeOrJson)
+        : parseVaultEnvelope(JSON.stringify(envelopeOrJson))
+    this.write(VAULT_STORAGE_KEY, JSON.stringify(envelope), 'importVault')
+    this.lockLocally()
+  }
+
+  async rehearseRecovery(
+    options?: VaultRecoveryRehearsalOptions
+  ): Promise<VaultRecoveryRehearsalResult> {
+    return rehearseVaultRecovery(options)
+  }
+
   /**
    * Exports the currently stored encrypted vault envelope as a canonical JSON string,
    * or `null` if no vault is stored.
@@ -743,6 +786,7 @@ export class CredentialVault {
   /** Lock this vault and tell other tabs to lock theirs. */
   lock(): void {
     this.lockLocally()
+    if (this.storage !== browserLocalStorage) return
     try {
       getVaultLockChannel()?.postMessage(VAULT_LOCK_MESSAGE)
     } catch {
@@ -778,4 +822,148 @@ export class CredentialVault {
       this.timeoutId = null
     }
   }
+}
+
+export interface VaultRecoveryRehearsalOptions {
+  /** Optional custom synthetic seeds to use for rehearsal. If omitted, random synthetic seeds are generated. */
+  syntheticMaterial?: SeedPair
+  /** Optional custom passphrase to use for rehearsal. If omitted, a strong synthetic passphrase is used. */
+  passphrase?: string
+  /** Optional custom isolated container to act as initial source. If omitted, an isolated container is created. */
+  isolatedContainer?: VaultStorage
+  /** Optional custom isolated container to act as recovery destination. If omitted, an isolated container is created. */
+  targetContainer?: VaultStorage
+  /** Whether to record completion in safe storage preferences. Defaults to true. */
+  markCompleted?: boolean
+  /** Storage container for UI preferences if marking completion. Defaults to browser localStorage if available. */
+  preferencesStorage?: Storage
+}
+
+export interface VaultRecoveryRehearsalResult {
+  success: boolean
+  syntheticSeedsVerified: boolean
+  isolatedExportVerified: boolean
+  isolatedImportVerified: boolean
+  originalCredentialsUntouched: boolean
+  rehearsalCompleted: boolean
+  exportedEnvelope: VaultEnvelope
+  timestamp: number
+}
+
+function liveStorage(): Storage | undefined {
+  return typeof window !== 'undefined' && window.localStorage ? window.localStorage : undefined
+}
+
+/**
+ * Perform a one-time vault recovery rehearsal with synthetic material in an isolated
+ * state container, verifying export and import without touching the user's active private credentials.
+ */
+export async function rehearseVaultRecovery(
+  options?: VaultRecoveryRehearsalOptions
+): Promise<VaultRecoveryRehearsalResult> {
+  // Capture current state of the user's live storage to verify safety boundary
+  const originalLiveStorage = liveStorage()?.getItem(VAULT_STORAGE_KEY) ?? null
+
+  // Guarantee isolated local state containers - NEVER touch user's active private credentials
+  const sourceContainer = options?.isolatedContainer ?? createIsolatedStateContainer()
+  const targetContainer = options?.targetContainer ?? createIsolatedStateContainer()
+  if (sourceContainer === browserLocalStorage || targetContainer === browserLocalStorage) {
+    throw new Error('Recovery rehearsal requires isolated storage containers')
+  }
+
+  // Generate or use synthetic material
+  const syntheticMaterial: SeedPair = options?.syntheticMaterial ?? {
+    credentialSeed: `synth_cred_${bufToHex(crypto.getRandomValues(new Uint8Array(16)) as unknown as ArrayBuffer)}`,
+    nullifierSeed: `synth_null_${bufToHex(crypto.getRandomValues(new Uint8Array(16)) as unknown as ArrayBuffer)}`,
+  }
+
+  const rehearsalPassphrase = options?.passphrase ?? 'SyntheticRehearsal#Vault2026!'
+
+  // 1. Setup the rehearsal vault in the isolated source container
+  const sourceVault = new CredentialVault(DEFAULT_TIMEOUT_MS, sourceContainer)
+  const destVault = new CredentialVault(DEFAULT_TIMEOUT_MS, targetContainer)
+  try {
+    await sourceVault.setup(rehearsalPassphrase, syntheticMaterial)
+
+    // 2. Verify export through isolated local state container
+    const exportedEnvelope = sourceVault.exportVault()
+    const serializedExport = JSON.stringify(exportedEnvelope)
+
+    // Fail-closed privacy check: synthetic seeds must never be present in plaintext in the exported envelope
+    if (
+      serializedExport.includes(syntheticMaterial.credentialSeed) ||
+      serializedExport.includes(syntheticMaterial.nullifierSeed)
+    ) {
+      throw new Error('Recovery rehearsal failed: exported envelope contains unencrypted private witness material')
+    }
+
+    const isolatedExportVerified =
+      exportedEnvelope.v === VAULT_VERSION && !!exportedEnvelope.salt && !!exportedEnvelope.iv && !!exportedEnvelope.ct
+
+    // 3. Verify import through isolated target state container
+    destVault.importVault(exportedEnvelope)
+    const isolatedImportVerified = destVault.hasVault() && destVault.isLocked()
+
+    // 4. Unlock with rehearsal passphrase and verify recovered seeds
+    const unlocked = await destVault.unlock(rehearsalPassphrase)
+    if (!unlocked) {
+      throw new Error('Recovery rehearsal failed: unable to unlock imported vault with rehearsal passphrase')
+    }
+
+    const recoveredSeeds = destVault.getSeeds()
+    const syntheticSeedsVerified =
+      !!recoveredSeeds &&
+      recoveredSeeds.credentialSeed === syntheticMaterial.credentialSeed &&
+      recoveredSeeds.nullifierSeed === syntheticMaterial.nullifierSeed
+
+    if (!syntheticSeedsVerified) {
+      throw new Error('Recovery rehearsal failed: recovered seeds do not match synthetic material')
+    }
+
+    // 6. Verify the user's actual credentials were completely untouched
+    const finalLiveStorage = liveStorage()?.getItem(VAULT_STORAGE_KEY) ?? null
+    const originalCredentialsUntouched = originalLiveStorage === finalLiveStorage
+    if (!originalCredentialsUntouched) {
+      throw new Error('Safety boundary violated: live credentials storage was modified during recovery rehearsal')
+    }
+
+    // 7. Mark rehearsal completed in safe UI preferences if enabled
+    let rehearsalCompleted = false
+    if (options?.markCompleted ?? true) {
+      const prefStorage = options?.preferencesStorage ?? liveStorage()
+      if (prefStorage) {
+        const safe = createSafeStorage(prefStorage)
+        safe.setUiPreferences({ ...safe.getUiPreferences(), vaultRecoveryRehearsed: true })
+      }
+      rehearsalCompleted = true
+    }
+
+    return {
+      success: true,
+      syntheticSeedsVerified,
+      isolatedExportVerified,
+      isolatedImportVerified,
+      originalCredentialsUntouched,
+      rehearsalCompleted,
+      exportedEnvelope,
+      timestamp: Date.now(),
+    }
+  } finally {
+    // 5. Clean up rehearsal state in memory and isolated storage, on success or failure
+    sourceVault.destroy()
+    destVault.destroy()
+  }
+}
+
+export function hasVaultRecoveryRehearsed(preferencesStorage?: Storage): boolean {
+  const prefStorage = preferencesStorage ?? liveStorage()
+  if (!prefStorage) return false
+  return createSafeStorage(prefStorage).getUiPreferences().vaultRecoveryRehearsed === true
+}
+
+export function resetVaultRecoveryRehearsal(preferencesStorage?: Storage): void {
+  const prefStorage = preferencesStorage ?? liveStorage()
+  if (!prefStorage) return
+  const safe = createSafeStorage(prefStorage)
+  safe.setUiPreferences({ ...safe.getUiPreferences(), vaultRecoveryRehearsed: false })
 }

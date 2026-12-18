@@ -130,6 +130,7 @@ export type SafeStorageLike = {
 export type PersistedUiPreferences = {
   currentView?: 'landing' | 'studio' | 'verify'
   selectedTier?: 'silent' | 'source' | 'seal'
+  vaultRecoveryRehearsed?: boolean
 }
 
 const STORAGE_KEY = 'harpocrates:ui-preferences'
@@ -140,6 +141,7 @@ const TIERS = new Set(['silent', 'source', 'seal'])
  * The only application data permitted in browser storage is:
  * - currentView: the active public navigation view
  * - selectedTier: the active public identity-tier selection
+ * - vaultRecoveryRehearsed: whether the one-time vault recovery rehearsal has completed
  *
  * Everything else is excluded by construction. In particular, seeds, proof
  * witnesses, generated proofs, and raw private inputs must remain in memory.
@@ -162,6 +164,9 @@ function sanitizePreferences(value: unknown): PersistedUiPreferences {
   if (typeof candidate.selectedTier === 'string' && TIERS.has(candidate.selectedTier)) {
     safe.selectedTier = candidate.selectedTier as PersistedUiPreferences['selectedTier']
   }
+  if (typeof candidate.vaultRecoveryRehearsed === 'boolean') {
+    safe.vaultRecoveryRehearsed = candidate.vaultRecoveryRehearsed
+  }
 
   return safe
 }
@@ -170,11 +175,44 @@ function browserStorage(name: StorageName): Storage {
   return window[name]
 }
 
-function createSafeStorage(name: StorageName) {
+/**
+ * In-memory storage container conforming to the standard Web Storage interface.
+ * Used for isolated testing and synthetic vault recovery rehearsals without touching
+ * the browser's live persistence or active private credentials.
+ */
+export function createIsolatedStateContainer(): Storage {
+  const store = new Map<string, string>()
+
+  return {
+    get length(): number {
+      return store.size
+    },
+    clear(): void {
+      store.clear()
+    },
+    getItem(key: string): string | null {
+      return store.has(key) ? store.get(key)! : null
+    },
+    key(index: number): string | null {
+      return Array.from(store.keys())[index] ?? null
+    },
+    removeItem(key: string): void {
+      store.delete(key)
+    },
+    setItem(key: string, value: string): void {
+      store.set(key, String(value))
+    },
+  }
+}
+
+export type StorageTarget = StorageName | Storage
+
+export function createSafeStorage(target: StorageTarget) {
+  const getStorage = (): Storage => (typeof target === 'string' ? browserStorage(target) : target)
   return {
     setItem(key: string, value: string) {
       try {
-        browserStorage(name).setItem(key, value)
+        getStorage().setItem(key, value)
       } catch (err) {
         const code = classifyErrorCode(err, 'VAULT_STORAGE_WRITE_FAILED')
         throw new VaultStorageError(code, 'setItem', { cause: err })
@@ -183,7 +221,7 @@ function createSafeStorage(name: StorageName) {
 
     getItem(key: string): string | null {
       try {
-        return browserStorage(name).getItem(key)
+        return getStorage().getItem(key)
       } catch (err) {
         const code = classifyErrorCode(err, 'VAULT_STORAGE_READ_FAILED')
         throw new VaultStorageError(code, 'getItem', { cause: err })
@@ -192,7 +230,7 @@ function createSafeStorage(name: StorageName) {
 
     removeItem(key: string) {
       try {
-        browserStorage(name).removeItem(key)
+        getStorage().removeItem(key)
       } catch (err) {
         const code = classifyErrorCode(err, 'VAULT_STORAGE_REMOVE_FAILED')
         throw new VaultStorageError(code, 'removeItem', { cause: err })
@@ -202,7 +240,7 @@ function createSafeStorage(name: StorageName) {
     setUiPreferences(value: PersistedUiPreferences) {
       const safe = sanitizePreferences(value)
       try {
-        browserStorage(name).setItem(STORAGE_KEY, JSON.stringify(safe))
+        getStorage().setItem(STORAGE_KEY, JSON.stringify(safe))
       } catch (err) {
         const code = classifyErrorCode(err, 'VAULT_STORAGE_WRITE_FAILED')
         throw new VaultStorageError(code, 'setUiPreferences', { cause: err })
@@ -212,7 +250,7 @@ function createSafeStorage(name: StorageName) {
     getUiPreferences(): PersistedUiPreferences {
       let stored: string | null
       try {
-        stored = browserStorage(name).getItem(STORAGE_KEY)
+        stored = getStorage().getItem(STORAGE_KEY)
       } catch (err) {
         const code = classifyErrorCode(err, 'VAULT_STORAGE_READ_FAILED')
         throw new VaultStorageError(code, 'getUiPreferences', { cause: err })
@@ -228,13 +266,17 @@ function createSafeStorage(name: StorageName) {
 
     clearUiPreferences() {
       try {
-        browserStorage(name).removeItem(STORAGE_KEY)
+        getStorage().removeItem(STORAGE_KEY)
       } catch (err) {
         const code = classifyErrorCode(err, 'VAULT_STORAGE_REMOVE_FAILED')
         throw new VaultStorageError(code, 'clearUiPreferences', { cause: err })
       }
     },
   }
+}
+
+export function createIsolatedSafeStorage(container: Storage = createIsolatedStateContainer()) {
+  return createSafeStorage(container)
 }
 
 export const safeLocalStorage = createSafeStorage('localStorage')

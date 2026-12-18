@@ -14,10 +14,14 @@ import {
   VaultStorageError,
   VaultValidationError,
   getVaultFormatCompatibility,
+  hasVaultRecoveryRehearsed,
   parseVaultEnvelope,
+  rehearseVaultRecovery,
+  resetVaultRecoveryRehearsal,
   validateVaultEnvelope,
+  type VaultEnvelope,
 } from './credentialVault'
-import type { SafeStorageLike } from './safeStorage'
+import { createIsolatedStateContainer, type SafeStorageLike } from './safeStorage'
 
 function bufToHex(buffer: ArrayBuffer): string {
   return [...new Uint8Array(buffer)].map((b) => b.toString(16).padStart(2, '0')).join('')
@@ -696,4 +700,203 @@ describe('CredentialVault', () => {
       expect(backing.get(VAULT_BACKUP_STORAGE_KEY)).toBe(legacyRaw)
     }, 20000)
   })
+
+  it('should validate envelope structure and reject invalid parameters', () => {
+    expect(() => validateVaultEnvelope(null)).toThrow('Vault corrupted: envelope must be an object')
+    expect(() => validateVaultEnvelope([])).toThrow('Vault corrupted: envelope must be an object')
+    expect(() => validateVaultEnvelope({ v: 3, salt: 'aa', iv: 'bb', ct: 'cc' })).toThrow('Unsupported vault version: 3')
+    expect(() => validateVaultEnvelope({ v: 1, salt: 'odd', iv: 'bb', ct: 'cc' })).toThrow('salt must be a non-empty hex string')
+    expect(() => validateVaultEnvelope({ v: 1, salt: 'aa'.repeat(16), iv: '', ct: 'cc' })).toThrow('iv must be a non-empty hex string')
+    expect(() =>
+      validateVaultEnvelope({ v: 1, salt: 'aa'.repeat(16), iv: 'bb'.repeat(12), ct: 'not-hex!' })
+    ).toThrow('ct must be a non-empty hex string')
+
+    const valid: VaultEnvelope = { v: 1, salt: 'aa'.repeat(16), iv: 'bb'.repeat(12), ct: 'cc'.repeat(32) }
+    expect(validateVaultEnvelope(valid)).toEqual(valid)
+  })
+
+  it('should export and import vault through isolated containers', async () => {
+    const isolatedContainer = createIsolatedStateContainer()
+    const isolatedVault = new CredentialVault({ storage: isolatedContainer })
+
+    // Exporting an empty vault throws
+    expect(() => isolatedVault.exportVault()).toThrow('Vault is empty')
+
+    const seeds = { credentialSeed: 'isolated-cred', nullifierSeed: 'isolated-null' }
+    await isolatedVault.setup('testPass123!', seeds)
+
+    const envelope = isolatedVault.exportVault()
+    expect(envelope.v).toBe(VAULT_VERSION)
+    expect(envelope.salt).toBeDefined()
+    expect(envelope.iv).toBeDefined()
+    expect(envelope.ct).toBeDefined()
+
+    // Import into a target container
+    const targetContainer = createIsolatedStateContainer()
+    const targetVault = new CredentialVault({ storage: targetContainer })
+    expect(targetVault.hasVault()).toBe(false)
+
+    targetVault.importVault(envelope)
+    expect(targetVault.hasVault()).toBe(true)
+    expect(targetVault.isLocked()).toBe(true)
+
+    // Unlocking target vault restores identical seeds
+    const unlocked = await targetVault.unlock('testPass123!')
+    expect(unlocked).toBe(true)
+    expect(targetVault.getSeeds()).toEqual(seeds)
+
+    // Window localStorage was not touched
+    expect(window.localStorage.getItem('harpocrates:credential-vault')).toBeNull()
+  })
+
+  it('should reject importing malformed or corrupted envelopes', async () => {
+    const isolatedContainer = createIsolatedStateContainer()
+    const isolatedVault = new CredentialVault({ storage: isolatedContainer })
+
+    expect(() => isolatedVault.importVault('invalid-json')).toThrow('Vault corrupted: unable to parse envelope')
+    expect(() => isolatedVault.importVault({ v: 1, salt: 'invalid', iv: 'aa', ct: 'bb' } as unknown as VaultEnvelope))
+      .toThrow('Unsupported vault parameter: salt must be a non-empty hex string')
+  })
+})
+
+describe('Vault Recovery Rehearsal with Synthetic Material', () => {
+  it('does not broadcast a cross-tab lock from isolated rehearsal vaults', async () => {
+    const listener = new BroadcastChannel(VAULT_LOCK_CHANNEL_NAME)
+    const messages: unknown[] = []
+    listener.onmessage = (event) => messages.push(event.data)
+    try {
+      await rehearseVaultRecovery({ markCompleted: false })
+      await new Promise((resolve) => setTimeout(resolve, 50))
+      expect(messages).toEqual([])
+    } finally {
+      listener.close()
+    }
+  })
+
+  beforeEach(() => {
+    window.localStorage.clear()
+    vi.useRealTimers()
+  })
+
+  afterEach(() => {
+    window.localStorage.clear()
+  })
+
+  it('should execute a successful one-time vault recovery rehearsal without touching live credentials', async () => {
+    // 1. Arrange: Setup existing real private credentials in window.localStorage
+    const realSeeds = { credentialSeed: 'real-production-secret-1', nullifierSeed: 'real-production-secret-2' }
+    const realVault = new CredentialVault()
+    await realVault.setup('realMasterPassword#1', realSeeds)
+    const initialRealEnvelope = window.localStorage.getItem('harpocrates:credential-vault')
+    expect(initialRealEnvelope).not.toBeNull()
+
+    // Status is initially false
+    expect(hasVaultRecoveryRehearsed()).toBe(false)
+
+    // 2. Act: Perform recovery rehearsal with synthetic material
+    const result = await rehearseVaultRecovery()
+
+    // 3. Assert: Verify rehearsal results
+    expect(result.success).toBe(true)
+    expect(result.syntheticSeedsVerified).toBe(true)
+    expect(result.isolatedExportVerified).toBe(true)
+    expect(result.isolatedImportVerified).toBe(true)
+    expect(result.originalCredentialsUntouched).toBe(true)
+    expect(result.rehearsalCompleted).toBe(true)
+    expect(result.exportedEnvelope.v).toBe(VAULT_VERSION)
+    expect(result.timestamp).toBeGreaterThan(0)
+
+    // 4. Assert: Plaintext privacy - synthetic material never exposed unencrypted
+    const exportedJson = JSON.stringify(result.exportedEnvelope)
+    expect(exportedJson).not.toContain('synth_cred_')
+    expect(exportedJson).not.toContain('synth_null_')
+
+    // 5. Assert: Active user's real private credentials remain strictly unchanged and functional
+    const postRehearsalEnvelope = window.localStorage.getItem('harpocrates:credential-vault')
+    expect(postRehearsalEnvelope).toBe(initialRealEnvelope)
+
+    // User can still unlock their real vault with their real password
+    const restoredRealVault = new CredentialVault()
+    const unlockedReal = await restoredRealVault.unlock('realMasterPassword#1')
+    expect(unlockedReal).toBe(true)
+    expect(restoredRealVault.getSeeds()).toEqual(realSeeds)
+
+    // 6. Assert: One-time status is tracked in safe UI preferences
+    expect(hasVaultRecoveryRehearsed()).toBe(true)
+
+    // Resetting works
+    resetVaultRecoveryRehearsal()
+    expect(hasVaultRecoveryRehearsed()).toBe(false)
+  }, 30000)
+
+  it('should support instance method rehearseRecovery with custom synthetic material', async () => {
+    const vaultInstance = new CredentialVault()
+    const customSynthetic = {
+      credentialSeed: 'synth_custom_credential_material_123',
+      nullifierSeed: 'synth_custom_nullifier_material_456',
+    }
+
+    const result = await vaultInstance.rehearseRecovery({
+      syntheticMaterial: customSynthetic,
+      passphrase: 'RehearsalPassphrase#2026',
+    })
+
+    expect(result.success).toBe(true)
+    expect(result.syntheticSeedsVerified).toBe(true)
+    expect(result.isolatedExportVerified).toBe(true)
+    expect(result.isolatedImportVerified).toBe(true)
+    expect(result.originalCredentialsUntouched).toBe(true)
+  }, 30000)
+
+  it('should fail closed when recovery rehearsal passphrase does not match', async () => {
+    const isolatedSource = createIsolatedStateContainer()
+    const isolatedTarget = createIsolatedStateContainer()
+
+    // Attempting rehearsal with an invalid unlock attempt
+    const customSynthetic = {
+      credentialSeed: 'synth_fail_cred_1',
+      nullifierSeed: 'synth_fail_null_2',
+    }
+
+    // Set up source vault
+    const sourceVault = new CredentialVault(15 * 60 * 1000, isolatedSource)
+    await sourceVault.setup('correctPassphrase', customSynthetic)
+    const exported = sourceVault.exportVault()
+
+    // Import into target
+    const destVault = new CredentialVault(15 * 60 * 1000, isolatedTarget)
+    destVault.importVault(exported)
+
+    // Attempt unlock with wrong passphrase
+    const unlockSuccess = await destVault.unlock('wrongPassphrase')
+    expect(unlockSuccess).toBe(false)
+    expect(destVault.isLocked()).toBe(true)
+    expect(destVault.getSeeds()).toBeNull()
+  }, 30000)
+
+  it('should fail closed if ciphertext in exported envelope is tampered', async () => {
+    const isolatedSource = createIsolatedStateContainer()
+    const isolatedTarget = createIsolatedStateContainer()
+
+    const sourceVault = new CredentialVault(15 * 60 * 1000, isolatedSource)
+    await sourceVault.setup('testPass', {
+      credentialSeed: 'synth_1',
+      nullifierSeed: 'synth_2',
+    })
+
+    const exported = sourceVault.exportVault()
+
+    // Tamper ciphertext
+    const tamperedCt = exported.ct.slice(0, -2) + (exported.ct.endsWith('00') ? 'ff' : '00')
+    const tamperedEnvelope = { ...exported, ct: tamperedCt }
+
+    const destVault = new CredentialVault(15 * 60 * 1000, isolatedTarget)
+    destVault.importVault(tamperedEnvelope)
+
+    // Decryption fails with invalid ciphertext
+    const unlockSuccess = await destVault.unlock('testPass')
+    expect(unlockSuccess).toBe(false)
+    expect(destVault.isLocked()).toBe(true)
+    expect(destVault.getSeeds()).toBeNull()
+  }, 30000)
 })

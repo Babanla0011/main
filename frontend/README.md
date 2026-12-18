@@ -75,6 +75,7 @@ All application-owned browser persistence must go through the wrappers in
 
 - `currentView`: the active navigation view
 - `selectedTier`: the active identity-tier selection
+- `vaultRecoveryRehearsed`: flag indicating whether the one-time vault recovery rehearsal has completed
 
 Credential or nullifier seeds, proof witnesses, generated proofs, raw private
 inputs, and every other field are prohibited from both `localStorage` and
@@ -112,3 +113,8 @@ or automatically during `vault.unlock(password)`):
 - Decrypts and validates the previous envelope into isolated memory before touching storage.
 - Encrypts and round-trip verifies the new `v: 2` envelope in isolated memory.
 - Preserves the previous encrypted envelope (including in `harpocrates:credential-vault:backup` during swap) until the new envelope verifies and primary storage readback succeeds.
+
+Credential seeds may be stored locally only in the encrypted VaultEnvelope
+managed by `CredentialVault`. To verify recovery preparedness without exposing
+live credentials, use `rehearseVaultRecovery()` which executes export and
+import roundtrips exclusively through isolated in-memory state containers.
