@@ -1,5 +1,5 @@
 {
-  "descriptor_sha256": "e1576cb15b7d949600f1245b360515b27d3c7365f9a5b9ea0e427e3911b6704b",
+  "descriptor_sha256": "4f5eef2aabee7e2b261eaf3d4dbce91e127eb5aa253c7e8087dabf865155768f",
   "encodings": {
     "circuit_version": "CURRENT_CIRCUIT_VERSION as Field; value 2",
     "credential_root": "pedersen([credential_secret])",
@@ -144,7 +144,7 @@
     },
     {
       "path": "zk/noir/silent_witness/src/main.nr",
-      "sha256": "dc265cdaf1c84b7b05790b7c517202299af3c62c3617a36c76b391e4f2dad5d9"
+      "sha256": "69530aeda5ea348b05e41b63275deb50bc5f51c990ba564f23bca9db8ca8c704"
     },
     {
       "path": "zk/noir/silent_witness_helper/src/main.nr",
