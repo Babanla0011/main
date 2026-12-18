@@ -72,7 +72,7 @@ function normalizeHash(value: string): string {
   return value.trim().toLowerCase().replace(/^0x/, '')
 }
 
-function sha2566(bytes: Uint8Array): string {
+function sha256(bytes: Uint8Array): string {
   return createHash('sha256').update(bytes).digest('hex')
 }
 
@@ -174,7 +174,7 @@ export async function verifyProofOffline(options: VerifyProofOptions): Promise<V
   const manifest = parseManifest(manifestRaw)
   const entry = resolveManifestEntry(manifest, options.artifactPath, options.circuitVersion)
   const expectedHash = extractExpectedHash(entry)
-  const actualHash = sha2566(artifactRaw)
+  const actualHash = sha256(artifactRaw)
   if (actualHash !== expectedHash) {
     throw new ProofVerifyError(
       'ARTIFACT_HASH_MISMATCH',
