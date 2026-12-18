@@ -513,6 +513,25 @@ const browserLocalStorage: SafeStorageLike = {
   removeItem: (key) => window.localStorage.removeItem(key),
 }
 
+/** BroadcastChannel name used to propagate vault lock events across tabs. */
+export const VAULT_LOCK_CHANNEL_NAME = 'credential-vault-lock'
+const VAULT_LOCK_MESSAGE = 'lock'
+
+let vaultLockChannel: BroadcastChannel | null | undefined
+
+/** Shared cross-tab lock channel, or null where BroadcastChannel is unavailable. */
+function getVaultLockChannel(): BroadcastChannel | null {
+  if (vaultLockChannel === undefined) {
+    try {
+      vaultLockChannel =
+        typeof BroadcastChannel === 'undefined' ? null : new BroadcastChannel(VAULT_LOCK_CHANNEL_NAME)
+    } catch {
+      vaultLockChannel = null
+    }
+  }
+  return vaultLockChannel
+}
+
 export class CredentialVault {
   private memoryKey: CryptoKey | null = null
   private seeds: SeedPair | null = null
@@ -528,6 +547,11 @@ export class CredentialVault {
       this.inactivityTimeoutMs = optionsOrTimeout.inactivityTimeoutMs ?? DEFAULT_TIMEOUT_MS
       this.storage = optionsOrTimeout.storage ?? browserLocalStorage
     }
+    // shortcut: listeners are never removed; fine for the app's long-lived vault instances.
+    getVaultLockChannel()?.addEventListener('message', (event: MessageEvent) => {
+      // Lock locally without rebroadcasting, so tabs never loop.
+      if (event.data === VAULT_LOCK_MESSAGE) this.lockLocally()
+    })
   }
 
   private read(key: string, operation: string): string | null {
@@ -716,7 +740,17 @@ export class CredentialVault {
     }
   }
 
+  /** Lock this vault and tell other tabs to lock theirs. */
   lock(): void {
+    this.lockLocally()
+    try {
+      getVaultLockChannel()?.postMessage(VAULT_LOCK_MESSAGE)
+    } catch {
+      // Broadcast is best-effort; the local lock already happened.
+    }
+  }
+
+  private lockLocally(): void {
     this.memoryKey = null
     zeroSeeds(this.seeds)
     this.seeds = null

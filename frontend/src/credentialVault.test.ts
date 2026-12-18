@@ -5,6 +5,7 @@ import {
   MAX_VAULT_ENVELOPE_BYTES,
   VAULT_BACKUP_STORAGE_KEY,
   VAULT_FORMAT_COMPATIBILITY,
+  VAULT_LOCK_CHANNEL_NAME,
   VAULT_STORAGE_KEY,
   VAULT_VERSION,
   VAULT_VERSION_V1,
@@ -302,6 +303,31 @@ describe('CredentialVault', () => {
     expect(() => validateVaultEnvelope({ ...v2, iterations: 1 })).toThrow('Unsupported vault parameter: iterations "1"')
     expect(() => validateVaultEnvelope({ ...v2, kdf: 'scrypt' })).toThrow('Unsupported vault parameter: kdf "scrypt"')
     expect(() => validateVaultEnvelope({ ...v2, cipher: 'AES-CBC' })).toThrow('Unsupported vault parameter: cipher "AES-CBC"')
+  })
+
+  it('should lock when another tab broadcasts a vault lock and broadcast its own lock', async () => {
+    const vault = new CredentialVault()
+    await vault.setup('broadcast-pass', { credentialSeed: 'c-seed', nullifierSeed: 'n-seed' })
+    expect(vault.isLocked()).toBe(false)
+
+    const otherTab = new BroadcastChannel(VAULT_LOCK_CHANNEL_NAME)
+    try {
+      const remote = new BroadcastChannel(VAULT_LOCK_CHANNEL_NAME)
+      remote.postMessage('ignored')
+      remote.postMessage('lock')
+      await vi.waitFor(() => expect(vault.isLocked()).toBe(true))
+      remote.close()
+
+      await vault.unlock('broadcast-pass')
+      expect(vault.isLocked()).toBe(false)
+      const lockSeen = new Promise((resolve) => {
+        otherTab.onmessage = (event) => resolve(event.data)
+      })
+      vault.lock()
+      await expect(lockSeen).resolves.toBe('lock')
+    } finally {
+      otherTab.close()
+    }
   })
 
   it('should redact private vault values from setup encryption and storage errors', async () => {
