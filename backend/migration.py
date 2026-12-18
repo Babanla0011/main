@@ -468,6 +468,28 @@ MIGRATIONS: list[Migration] = [
             WHERE ledger IS NOT NULL;
         """,
     ),
+    Migration(
+        id=15,
+        name="create registration_conflicts quarantine table",
+        sql="""
+        CREATE TABLE IF NOT EXISTS registration_conflicts (
+            id              BIGSERIAL PRIMARY KEY,
+            idempotency_key TEXT      NOT NULL,
+            conflict_field  TEXT      NOT NULL,
+            proof_id        TEXT,
+            video_hash      TEXT,
+            source_address  TEXT,
+            tx_hash         TEXT,
+            conflict_tier_incoming TEXT,
+            created_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
+            expires_at      TIMESTAMPTZ NOT NULL DEFAULT now() + INTERVAL '30 days'
+        );
+        CREATE INDEX IF NOT EXISTS registration_conflicts_key_idx
+            ON registration_conflicts (idempotency_key);
+        CREATE INDEX IF NOT EXISTS registration_conflicts_expires_at_idx
+            ON registration_conflicts (expires_at);
+        """,
+    ),
 ]
 
 
@@ -559,6 +581,7 @@ EXPECTED_TABLES: dict[str, list[dict[str, str]]] = {
         {"column": "expires_at", "type": "timestamp with time zone"},
         {"column": "legal_hold", "type": "boolean"},
         {"column": "event_index", "type": "integer"},
+        {"column": "ledger", "type": "bigint"},
     ],
     "lineage_events": [
         {"column": "id", "type": "bigint"},
@@ -643,6 +666,18 @@ EXPECTED_TABLES: dict[str, list[dict[str, str]]] = {
         {"column": "cursor", "type": "text"},
         {"column": "ledger", "type": "bigint"},
         {"column": "updated_at", "type": "timestamp with time zone"},
+    ],
+    "registration_conflicts": [
+        {"column": "id", "type": "bigint"},
+        {"column": "idempotency_key", "type": "text"},
+        {"column": "conflict_field", "type": "text"},
+        {"column": "proof_id", "type": "text"},
+        {"column": "video_hash", "type": "text"},
+        {"column": "source_address", "type": "text"},
+        {"column": "tx_hash", "type": "text"},
+        {"column": "conflict_tier_incoming", "type": "text"},
+        {"column": "created_at", "type": "timestamp with time zone"},
+        {"column": "expires_at", "type": "timestamp with time zone"},
     ],
 }
 
