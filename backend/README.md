@@ -573,6 +573,23 @@ on-chain proof identifiers before inserting them into read views:
 - **Hexadecimal Identifiers**: Standard 32-byte hex strings (with or without `0x`/`0X` prefix) and raw 32-byte values are normalized to 64 lowercase hexadecimal characters.
 - **Fail-Closed Unsafe Coercion Rejection**: Floating-point numbers, fractional notation (e.g. `123.45`, `1.0`), exponent/scientific notation (e.g. `1e10`, `1.5e3`), booleans (`True`/`False`), negative values, and malformed strings are strictly rejected with `ValueError`. In the chain indexer event loop, events with malformed or coerced proof IDs are rejected fail-closed and tracked under the skipped/unknown topic metrics without corrupting the read view.
 
+## Storage Quota Exhaustion vs. Evidence Corruption
+
+`storage.py`, `evidence_storage.py`, and `errors.py` separate operational disk
+capacity limits from cryptographic or digest corruption using stable machine
+reason codes:
+
+- `STORAGE_QUOTA_EXHAUSTED` (`retryable: true`, `quarantined: false`): Returned
+  when `ENOSPC`, `EDQUOT`, Windows disk-full errors, `HARPOCRATES_STORAGE_QUOTA_BYTES`,
+  or `HARPOCRATES_STORAGE_MIN_FREE_BYTES` prevent writing or staging bytes.
+  Existing valid evidence is **never** quarantined or overwritten on capacity
+  exhaustion and succeeds once free space is restored.
+- `EVIDENCE_CORRUPTED` (`retryable: false`, `quarantined: true`): Returned only
+  when Fernet AEAD authentication (`InvalidToken`) or canonical SHA-256 digest
+  verification fails.
+- `STORAGE_IO_UNAVAILABLE` (`retryable: true`, `quarantined: false`): Returned
+  for transient non-quota filesystem I/O errors without quarantining valid blobs.
+
 ## Test
 
 ```powershell
