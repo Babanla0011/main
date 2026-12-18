@@ -273,3 +273,13 @@ The returned `ProofWorkerResourceAdmissionDecision` is privacy-safe (byte counts
 - **Threads**: multithreaded WASM (`1–8` threads) when `crossOriginIsolated` is true and the device is not memory-constrained; otherwise preserves a safe `single-threaded-fallback` (`1` thread) with explicit reason codes (`fallback_single_thread_not_isolated`, `fallback_single_thread_memory_constrained`, or `fallback_single_thread_low_concurrency`).
 - **Concurrency**: active tasks vs. `maxConcurrentTasks` (default `1`), failing closed with `concurrency_limit_reached` when no slot is available.
 
+
+
+## Per-Operation Proof Memory Accounting
+
+`frontend/src/proofWorkerMemory.ts` (`ProofOperationMemoryAccountant` / `createProofOperationMemoryAccountant`) and `ProofWorkerManager` (`frontend/src/workers/proof-worker-manager.ts`) track allocated and released buffer classes per operation with bounded counters:
+
+- **Buffer classes**: `artifact`, `witness`, `proof`, `publicInput`, and `secret` (`PROOF_MEMORY_BUFFER_CLASSES`). Each class reports `allocatedCount`, `releasedCount`, `allocatedBytes`, `releasedBytes`, `activeBytes`, and `peakBytes`.
+- **Bounded counters & history**: Per-class allocations are bounded by `PROOF_MEMORY_ACCOUNTING_LIMITS.maxClassAllocations` (`1024`) and per-class/runtime byte budgets from `PROOF_WORKER_MEMORY_LIMITS`. `ProofWorkerManager` retains at most `PROOF_MEMORY_ACCOUNTING_LIMITS.maxTrackedOperations` (`32`) operation reports, evicting the oldest settled entries first.
+- **Fail-closed accounting**: Over-budget allocations, counter cap overflows, negative/non-integer byte counts, unknown buffer classes, and releases exceeding active bytes or allocation counts fail closed with `CircuitInputError`.
+- **Privacy & precision boundary**: Reports (`getOperationMemoryReport(id)`, `getMemoryAccountingSnapshot()`) never include witness, proof, or secret contents. Every report explicitly sets `precision: 'operation-buffer-estimate'` and `browserWidePrecision: false` to avoid claiming browser-wide heap, WASM, or OS-level memory precision.
