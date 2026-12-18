@@ -159,7 +159,7 @@ describe('StudioView – stage focus restoration', () => {
 
     rerender(studio(makeEvidence({ stage: 'ready', isCancellable: false, proof })))
 
-    expect(screen.getByRole('button', { name: /register proof/i })).toHaveFocus()
+    expect(screen.getByRole('button', { name: /review before registering/i })).toHaveFocus()
   })
 
   it('falls back to the status heading when the next action is disabled', () => {
@@ -179,7 +179,7 @@ describe('StudioView – stage focus restoration', () => {
       ),
     )
 
-    expect(screen.getByRole('button', { name: /register proof/i })).toBeDisabled()
+    expect(screen.getByRole('button', { name: /review before registering/i })).toBeDisabled()
     expect(screen.getByRole('heading', { name: 'Evidence package ready' })).toHaveFocus()
   })
 })

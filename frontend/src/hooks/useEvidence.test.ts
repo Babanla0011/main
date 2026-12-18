@@ -478,6 +478,9 @@ describe('useEvidence guided network mismatch recovery', () => {
   it('populates required and current wallet networks on mismatch and resumes only after fresh validation', async () => {
     const { result } = await prepareEvidence()
 
+    await act(async () => {
+      await result.current.openReview()
+    })
     getWalletNetworkMock.mockResolvedValueOnce('Public Global Stellar Network ; September 2015')
     await act(async () => {
       await result.current.registerProof('GSOURCEGAUTH')
@@ -519,6 +522,9 @@ describe('useEvidence guided network mismatch recovery', () => {
   it('refuses to resume when the selected identity tier changed since evidence preparation', async () => {
     const { result } = await prepareEvidence()
 
+    await act(async () => {
+      await result.current.openReview()
+    })
     getWalletNetworkMock.mockResolvedValueOnce('Public Global Stellar Network ; September 2015')
     await act(async () => {
       await result.current.registerProof('GSOURCEGAUTH')
@@ -855,4 +861,3 @@ describe('useEvidence upload admission and queue state', () => {
     })
   })
 })
-

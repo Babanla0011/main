@@ -288,3 +288,19 @@ with observation provenance without replacing the stage model:
   older than `DEFAULT_OBSERVATION_STALE_MS`) from **Source disagreement**
   (contradictory identity tiers, mismatched video hashes, revoked on-chain
   records vs. active backend events, or metadata envelope mismatches).
+
+## Evidence Processing Review
+
+Before submitting a proof to Stellar, Evidence Studio requires an explicit
+pre-registration review step (`openReview` / `EvidenceReviewSnapshot` in
+`src/hooks/useEvidence.ts`, rendered by `src/views/StudioView.tsx`):
+
+- Displays the selected **Identity Tier**, the canonical **Statement Digest**
+  (SHA-256 over the public registration statement, excluding private seeds and
+  raw media), and the target **Stellar Network** name and passphrase.
+- Automatically invalidates an active review whenever the source file, identity
+  tier, or Silent Witness proof parameters (`credentialSeed`, `nullifierSeed`)
+  change, requiring a fresh review before registration can proceed.
+- Enforces fail-closed registration in `registerProof`: submission is blocked
+  unless a valid review snapshot matching the current file and proof parameters
+  is active.

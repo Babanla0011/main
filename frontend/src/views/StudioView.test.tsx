@@ -7,6 +7,23 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest'
 import { render, screen, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
+
+vi.mock('../stellar', () => ({
+  CONTRACT_NETWORK_PASSPHRASE: 'Test SDF Network ; September 2015',
+  getVerifierState: vi.fn().mockResolvedValue(null),
+  expireProof: vi.fn(),
+  correctProof: vi.fn(),
+}))
+
+vi.mock('../harpocratesRegistry', () => ({
+  CONTRACT_NETWORK_PASSPHRASE: 'Test SDF Network ; September 2015',
+  getVerifierState: vi.fn().mockResolvedValue(null),
+  getOpenDisputeCount: vi.fn().mockResolvedValue(0),
+  getProofHistory: vi.fn().mockResolvedValue({ entries: [], total: 0 }),
+  expireProof: vi.fn(),
+  correctProof: vi.fn(),
+}))
+
 import { StudioView } from './StudioView'
 import { buildProofPreparationPreview } from '../proofPreparationPreview'
 import type { UseEvidenceReturn } from '../hooks/useEvidence'
@@ -70,6 +87,10 @@ function makeEvidence(overrides: Partial<UseEvidenceReturn>): UseEvidenceReturn 
     uploadErrorKind: 'none',
     isRejectedUpload: false,
     isInvalidEvidence: false,
+    review: null,
+    reviewInvalidatedReason: null,
+    openReview: vi.fn(),
+    closeReview: vi.fn(),
     handleEvidence: vi.fn(),
     retryUpload: vi.fn(),
     retryEvidence: vi.fn(),
@@ -302,7 +323,7 @@ describe('StudioView – guided network mismatch recovery', () => {
     expect(alert).toHaveTextContent('Mainnet')
     expect(alert).not.toHaveTextContent('GSOURCEGAUTH')
 
-    expect(screen.getByRole('button', { name: /register proof/i })).toBeDisabled()
+    expect(screen.getByRole('button', { name: /review before registering/i })).toBeDisabled()
 
     await user.click(screen.getByRole('button', { name: /re-validate & resume/i }))
     expect(revalidateNetworkMismatch).toHaveBeenCalledWith('GSOURCEGAUTH')
@@ -333,7 +354,7 @@ describe('StudioView – guided network mismatch recovery', () => {
 
     const alert = screen.getByRole('alert', { name: 'Guided network mismatch recovery' })
     expect(alert).toHaveTextContent(/Selected identity tier changed since evidence preparation/i)
-    expect(screen.getByRole('button', { name: /register proof/i })).toBeDisabled()
+    expect(screen.getByRole('button', { name: /review before registering/i })).toBeDisabled()
 
     rerender(
       <StudioView
@@ -352,7 +373,7 @@ describe('StudioView – guided network mismatch recovery', () => {
     expect(
       screen.queryByRole('alert', { name: 'Guided network mismatch recovery' }),
     ).not.toBeInTheDocument()
-    expect(screen.getByRole('button', { name: /register proof/i })).not.toBeDisabled()
+    expect(screen.getByRole('button', { name: /review before registering/i })).not.toBeDisabled()
   })
 })
 
@@ -500,5 +521,102 @@ describe('StudioView – evidence notes and recoverable failure retry', () => {
     }
     renderStudio(makeEvidence({ stage: 'ready', proof: proofWithNotes }))
     expect(screen.getByText('Observed at 14:00 UTC')).toBeInTheDocument()
+  })
+})
+
+describe('StudioView – evidence processing review', () => {
+  it('shows Review before registering button and opens review on click', async () => {
+    const user = userEvent.setup()
+    const openReview = vi.fn()
+    renderStudio(makeEvidence({ stage: 'ready', proof, openReview }))
+
+    const reviewBtn = screen.getByRole('button', { name: /review before registering/i })
+    expect(reviewBtn).toBeEnabled()
+    await user.click(reviewBtn)
+    expect(openReview).toHaveBeenCalledTimes(1)
+  })
+
+  it('renders identity tier, statement digest, and network in the review screen', async () => {
+    const user = userEvent.setup()
+    const registerProof = vi.fn()
+    const closeReview = vi.fn()
+    const digest = 'f'.repeat(64)
+
+    renderStudio(
+      makeEvidence({
+        stage: 'ready',
+        proof,
+        registerProof,
+        closeReview,
+        review: {
+          tier: 'silent',
+          tierTitle: 'Silent Witness',
+          tierLabel: 'Anonymous Credential',
+          statementDigest: digest,
+          networkName: 'Testnet',
+          networkPassphrase: 'Test SDF Network ; September 2015',
+          proofId: proof.proofId,
+          videoHash: proof.videoHash,
+          metadataHash: proof.metadataHash,
+          sourceHash: proof.sourceHash,
+        },
+      }),
+    )
+
+    const region = screen.getByRole('region', { name: 'Evidence processing review' })
+    expect(region).toBeInTheDocument()
+    expect(region).toHaveTextContent('Silent Witness (Anonymous Credential)')
+    expect(screen.getByTestId('review-statement-digest')).toHaveTextContent(digest)
+    expect(region).toHaveTextContent('Testnet')
+    expect(region).toHaveTextContent('Test SDF Network ; September 2015')
+
+    await user.click(screen.getByRole('button', { name: /confirm & register proof/i }))
+    expect(registerProof).toHaveBeenCalledWith('GSOURCEGAUTH')
+
+    await user.click(screen.getByRole('button', { name: 'Back' }))
+    expect(closeReview).toHaveBeenCalledTimes(1)
+  })
+
+  it('keeps Confirm & register disabled while a network mismatch is unresolved', () => {
+    const registerProof = vi.fn()
+    renderStudio(
+      makeEvidence({
+        stage: 'ready',
+        proof,
+        registerProof,
+        networkMismatch: 'Wallet is on Mainnet but the contract is deployed on Testnet.',
+        review: {
+          tier: 'silent',
+          tierTitle: 'Silent Witness',
+          tierLabel: 'Anonymous Credential',
+          statementDigest: 'f'.repeat(64),
+          networkName: 'Testnet',
+          networkPassphrase: 'Test SDF Network ; September 2015',
+          proofId: proof.proofId,
+          videoHash: proof.videoHash,
+          metadataHash: proof.metadataHash,
+          sourceHash: proof.sourceHash,
+        },
+      }),
+    )
+
+    expect(screen.getByRole('button', { name: /confirm & register proof/i })).toBeDisabled()
+    expect(screen.queryByRole('button', { name: /review before registering/i })).not.toBeInTheDocument()
+  })
+
+  it('displays an invalidation alert when reviewInvalidatedReason is set', () => {
+    renderStudio(
+      makeEvidence({
+        stage: 'ready',
+        proof,
+        review: null,
+        reviewInvalidatedReason:
+          'Review invalidated because the identity tier changed. Review again before registering.',
+      }),
+    )
+
+    expect(screen.getByRole('alert')).toHaveTextContent(/identity tier changed/i)
+    expect(screen.queryByRole('region', { name: 'Evidence processing review' })).not.toBeInTheDocument()
+    expect(screen.getByRole('button', { name: /review before registering/i })).toBeInTheDocument()
   })
 })

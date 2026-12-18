@@ -2217,6 +2217,83 @@ input:focus-visible,
   border-color: rgba(255, 120, 100, 0.35);
 }
 
+.review-invalidated-banner {
+  margin: 0 0 16px;
+  padding: 10px 14px;
+  border: 1px solid rgba(255, 190, 120, 0.4);
+  background: rgba(255, 190, 120, 0.08);
+  color: rgba(255, 215, 160, 0.92);
+  font-size: 13px;
+  border-radius: 6px;
+}
+
+.evidence-review {
+  margin: 0 0 20px;
+  padding: 16px;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  border-radius: 8px;
+  background: rgba(255, 255, 255, 0.03);
+}
+
+.evidence-review__header {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+
+.evidence-review__header h3 {
+  margin: 0;
+  color: rgba(255, 255, 255, 0.85);
+  font-family: var(--mono);
+  font-size: 13px;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+}
+
+.evidence-review__summary {
+  margin: 0 0 12px;
+  color: rgba(255, 255, 255, 0.65);
+  font-size: 13px;
+}
+
+.evidence-review__list {
+  margin: 0 0 14px;
+  padding: 0;
+}
+
+.evidence-review__row {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 6px 0;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.06);
+}
+
+.evidence-review__row:last-child {
+  border-bottom: none;
+}
+
+.evidence-review__label {
+  color: rgba(255, 255, 255, 0.45);
+  font-size: 12px;
+  flex-shrink: 0;
+}
+
+.evidence-review__value {
+  margin: 0;
+  font-size: 12px;
+  color: rgba(255, 255, 255, 0.88);
+  text-align: right;
+  word-break: break-all;
+}
+
+.evidence-review__footnote {
+  margin: 0 0 14px;
+  font-size: 12px;
+}
+
 /* ── OS high-contrast support (Issue #318) ─────────────────────────────────
    The app has no JS theme system by design: high-contrast rendering follows
    the operating system's `prefers-contrast` / `forced-colors` signals through
