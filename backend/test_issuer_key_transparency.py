@@ -17,6 +17,8 @@ from issuer_key_transparency import (
     MAX_SIMULATION_ITEMS,
     CapturedEvidenceSample,
     CheckpointLineage,
+    SNAPSHOT_PROTOCOL,
+    CheckpointReference,
     DirectoryCache,
     DirectoryCheckpoint,
     DirectoryEvent,
@@ -29,8 +31,10 @@ from issuer_key_transparency import (
     IssuerKey,
     IssuerManifest,
     KeyLifecycleChange,
+    IssuerTrustSnapshot,
     KeyStatus,
     LifecycleEventRef,
+    PolicyVersion,
     TransparencyError,
     canonicalize_validity_explanation,
     canonicalize_manifest,
@@ -38,6 +42,7 @@ from issuer_key_transparency import (
     canonicalize_simulation_report,
     apply_directory_import,
     checkpoint_hash,
+    canonicalize_trust_snapshot,
     compute_tree_head,
     create_activation_event,
     create_rotation_event,
@@ -45,6 +50,8 @@ from issuer_key_transparency import (
     evaluate_captured_evidence,
     event_hash,
     explain_historical_key_validity,
+    export_offline_trust_snapshot,
+    import_offline_trust_snapshot,
     key_valid_for_historical_signature,
     key_was_compromised_at,
     manifest_hash,
@@ -54,7 +61,9 @@ from issuer_key_transparency import (
     simulate_trust_policy,
     simulation_report_hash,
     trust_policy_hash,
+    trust_snapshot_hash,
     verify_checkpoint_consistency,
+    verify_offline_trust_snapshot,
 )
 
 ORG = "a" * 64
@@ -874,6 +883,167 @@ class DirectoryImportPreviewTests(unittest.TestCase):
             self.assertNotIn(forbidden, blob)
         self.assertIn("checkpointLineage", payload)
         self.assertIn("keyChanges", payload)
+
+
+class OfflineTrustSnapshotTests(unittest.TestCase):
+    def _build_directory_and_checkpoints(
+        self,
+    ) -> tuple[IssuerDirectory, list[DirectoryCheckpoint]]:
+        e0 = create_activation_event(ORG, "k1", KEY_A, 0, 1000)
+        d = rebuild_directory(ORG, [e0])
+        m1 = _manifest([IssuerKey("k1", KEY_A, "ed25519", 1000)], valid_from=1000)
+        h1 = d.publish_manifest(m1)
+        cp1 = d.make_checkpoint(timestamp=1500, signature_hash=SIG)
+
+        e1 = create_rotation_event(ORG, "k2", KEY_B, "k1", 1, 2000, event_hash(e0))
+        d.append_event(e1)
+        m2 = _manifest(
+            [IssuerKey("k2", KEY_B, "ed25519", 2000)],
+            predecessor=h1,
+            valid_from=2000,
+        )
+        d.publish_manifest(m2)
+        cp2 = d.make_checkpoint(timestamp=2500, signature_hash=SIG)
+        return d, [cp1, cp2]
+
+    def test_export_roundtrip_and_deterministic_hash(self) -> None:
+        d, checkpoints = self._build_directory_and_checkpoints()
+        policies = [
+            PolicyVersion(policy_version="2026.1", policy_hash=POLICY, effective_from=1000),
+            PolicyVersion(policy_version="2026.2", policy_hash="1" * 64, effective_from=2000),
+        ]
+
+        snap_a = export_offline_trust_snapshot(
+            [d], checkpoints, policies, exported_at=3000
+        )
+        # Reversed input order must yield identical canonical encoding and hash
+        snap_b = export_offline_trust_snapshot(
+            [d], list(reversed(checkpoints)), list(reversed(policies)), exported_at=3000
+        )
+
+        self.assertEqual(snap_a.protocol, SNAPSHOT_PROTOCOL)
+        self.assertEqual(len(snap_a.manifests), 2)
+        self.assertEqual(len(snap_a.checkpoint_references), 2)
+        self.assertEqual(len(snap_a.policy_versions), 2)
+        self.assertEqual(canonicalize_trust_snapshot(snap_a), canonicalize_trust_snapshot(snap_b))
+        self.assertEqual(trust_snapshot_hash(snap_a), trust_snapshot_hash(snap_b))
+        self.assertEqual(snap_a.checkpoint_references[0].checkpoint_hash, checkpoint_hash(checkpoints[0]))
+
+        # Round-trip import and verify
+        raw = canonicalize_trust_snapshot(snap_a)
+        reloaded = import_offline_trust_snapshot(raw)
+        self.assertEqual(trust_snapshot_hash(reloaded), trust_snapshot_hash(snap_a))
+        self.assertEqual(verify_offline_trust_snapshot(reloaded), [])
+
+    def test_snapshot_excludes_evidence_private_identifiers(self) -> None:
+        d, checkpoints = self._build_directory_and_checkpoints()
+        policies = [PolicyVersion(policy_version="2026.1", policy_hash=POLICY)]
+        snap = export_offline_trust_snapshot([d], checkpoints, policies, exported_at=3000)
+
+        raw = canonicalize_trust_snapshot(snap).lower()
+        for forbidden in (
+            "evidencedigestbinding",
+            "capturenonce",
+            "devicecommitment",
+            "evidenceid",
+            "sealid",
+            "proofid",
+            "nullifier",
+            "email",
+            "legalname",
+        ):
+            self.assertNotIn(forbidden, raw)
+
+        # Injecting evidence-specific private identifiers must fail closed on import
+        tampered_top = snap.to_dict()
+        tampered_top["evidenceDigestBinding"] = "a" * 64
+        with self.assertRaises(TransparencyError) as ctx:
+            import_offline_trust_snapshot(tampered_top)
+        self.assertIn("forbidden private field", str(ctx.exception).lower())
+
+        tampered_cp = snap.to_dict()
+        tampered_cp["checkpointReferences"][0]["captureNonce"] = "b" * 64
+        with self.assertRaises(TransparencyError) as ctx:
+            import_offline_trust_snapshot(tampered_cp)
+        self.assertIn("forbidden private field", str(ctx.exception).lower())
+
+        tampered_manifest = snap.to_dict()
+        tampered_manifest["manifests"][0]["deviceCommitment"] = "c" * 64
+        with self.assertRaises(TransparencyError) as ctx:
+            import_offline_trust_snapshot(tampered_manifest)
+        self.assertIn("forbidden private field", str(ctx.exception).lower())
+
+        tampered_policy = snap.to_dict()
+        tampered_policy["policyVersions"][0]["evidenceId"] = "ev-123"
+        with self.assertRaises(TransparencyError) as ctx:
+            import_offline_trust_snapshot(tampered_policy)
+        self.assertIn("forbidden private field", str(ctx.exception).lower())
+
+    def test_export_rejects_inconsistent_checkpoint(self) -> None:
+        d, checkpoints = self._build_directory_and_checkpoints()
+        forged_cp = DirectoryCheckpoint(
+            tree_head_hash="9" * 64,
+            event_count=checkpoints[-1].event_count,
+            timestamp=2500,
+            organization_identity_hash=ORG,
+            manifest_hash=checkpoints[-1].manifest_hash,
+            signature_hash=SIG,
+        )
+        with self.assertRaises(TransparencyError) as ctx:
+            export_offline_trust_snapshot(
+                [d],
+                [forged_cp],
+                [PolicyVersion(policy_version="2026.1", policy_hash=POLICY)],
+                exported_at=3000,
+            )
+        self.assertIn("inconsistent checkpoint", str(ctx.exception).lower())
+
+    def test_export_rejects_conflicting_policy_versions(self) -> None:
+        d, checkpoints = self._build_directory_and_checkpoints()
+        with self.assertRaises(TransparencyError) as ctx:
+            export_offline_trust_snapshot(
+                [d],
+                checkpoints,
+                [
+                    PolicyVersion(policy_version="2026.1", policy_hash=POLICY),
+                    PolicyVersion(policy_version="2026.1", policy_hash="2" * 64),
+                ],
+                exported_at=3000,
+            )
+        self.assertIn("conflicting policyhash", str(ctx.exception).lower())
+
+    def test_export_rejects_directory_without_manifest(self) -> None:
+        empty_dir = IssuerDirectory(ORG)
+        with self.assertRaises(TransparencyError) as ctx:
+            export_offline_trust_snapshot([empty_dir], [], [], exported_at=3000)
+        self.assertIn("without a published manifest", str(ctx.exception).lower())
+
+    def test_verify_flags_checkpoint_referencing_missing_manifest(self) -> None:
+        d, checkpoints = self._build_directory_and_checkpoints()
+        snap = IssuerTrustSnapshot(
+            exported_at=3000,
+            manifests=[d.current_manifest],  # type: ignore[list-item]
+            checkpoint_references=[CheckpointReference.from_checkpoint(checkpoints[0])],
+            policy_versions=[PolicyVersion(policy_version="2026.1", policy_hash=POLICY)],
+        )
+        errors = verify_offline_trust_snapshot(snap)
+        self.assertTrue(any("missing manifest" in e.lower() for e in errors))
+
+    def test_import_rejects_unsupported_protocol_and_unknown_fields(self) -> None:
+        d, checkpoints = self._build_directory_and_checkpoints()
+        snap = export_offline_trust_snapshot(
+            [d], checkpoints, [PolicyVersion("2026.1", POLICY)], exported_at=3000
+        )
+        bad_proto = snap.to_dict()
+        bad_proto["protocol"] = "unknown-protocol"
+        with self.assertRaises(TransparencyError):
+            import_offline_trust_snapshot(bad_proto)
+
+        extra_field = snap.to_dict()
+        extra_field["unexpectedKey"] = "value"
+        with self.assertRaises(TransparencyError) as ctx:
+            import_offline_trust_snapshot(extra_field)
+        self.assertIn("unsupported field", str(ctx.exception).lower())
 
 
 if __name__ == "__main__":

@@ -58,6 +58,17 @@ Before applying an incoming event log, manifest update, or checkpoint to local t
 - Fails closed on rollback, split views, broken event/rotation/manifest links, or checkpoint equivocation (`acceptable=False`, populated `errors`).
 - Only `apply_directory_import(directory, preview)` mutates trust state, and it refuses rejected previews or directories whose state diverged after the preview was generated.
 
+## Offline issuer trust snapshots
+
+For air-gapped or offline verification, `export_offline_trust_snapshot` produces a deterministic canonical JSON snapshot (`protocol: harpocrates-issuer-trust-snapshot`, `version: 1`) containing **only**:
+
+- `manifests` — public issuer manifests (current and, optionally, historical rotation manifests)
+- `checkpointReferences` — public `CheckpointReference` entries (`checkpointHash`, `treeHeadHash`, `eventCount`, `timestamp`, `organizationIdentityHash`, `manifestHash`, optional `signatureHash`)
+- `policyVersions` — public `PolicyVersion` entries (`policyVersion`, `policyHash`, optional `effectiveFrom`)
+- `exportedAt` — snapshot export timestamp
+
+Evidence-specific private identifiers (such as `evidenceDigestBinding`, `captureNonce`, `deviceCommitment`, `evidenceId`, `sealId`, `proofId`, `nullifier`) and private organization fields are excluded on export and rejected fail-closed by `import_offline_trust_snapshot`. Use `verify_offline_trust_snapshot` to validate manifest references, bounds, and policy-version consistency before trusting an imported snapshot.
+
 ## Caching & freshness (fail-closed)
 
 | Mode | Max age | Behavior |
