@@ -1,11 +1,14 @@
 from __future__ import annotations
 
 import base64
+import functools
 import binascii
 import hashlib
+import json
 import logging
 import re
 import os
+import threading
 import time
 from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta, timezone
@@ -1198,6 +1201,22 @@ def purge_expired_events(batch_size: int = RETENTION_BATCH_DEFAULT_SIZE) -> list
 
 
 _JOBS: dict[int, dict[str, Any]] = {}
+# Guards check-then-write on job records: a worker's main loop and its work
+# thread can touch the same job concurrently (release vs. late completion).
+_JOBS_LOCK = threading.RLock()
+
+
+def _with_jobs_lock(func):
+    """Serialise an in-memory job mutation under ``_JOBS_LOCK``."""
+
+    @functools.wraps(func)
+    def locked(*args, **kwargs):
+        with _JOBS_LOCK:
+            return func(*args, **kwargs)
+
+    return locked
+
+
 
 # Bounded per-job attempt history (see docs/job-status.md). Each lease opens an
 # attempt; progress and the terminal outcome are recorded on it. Only the
@@ -1430,6 +1449,7 @@ def get_job(job_id: int) -> dict[str, Any] | None:
     return _JOBS.get(job_id)
 
 
+@_with_jobs_lock
 def cancel_job(job_id: int, *, reason: str | None = None) -> bool:
     """Cancel a pending or running job without affecting failure retry counts.
 
@@ -1447,6 +1467,7 @@ def cancel_job(job_id: int, *, reason: str | None = None) -> bool:
     return False
 
 
+@_with_jobs_lock
 def mark_job_cancelled(job_id: int, reason: str | None = None) -> bool:
     """Record intentional worker cancellation for a job.
 
@@ -1493,6 +1514,27 @@ def is_job_cancelled(job_id: int) -> bool:
     return bool(job and job.get("status") == "cancelled")
 
 
+def _claim_is_current(job: dict[str, Any], generation: int | None, action: str) -> bool:
+    """Return whether a write from the claim ``generation`` may touch ``job``.
+
+    Every lease and every release bumps the job's ``_claim_generation``, so a
+    worker that lost its claim (for example after the shutdown grace period
+    expired and the job was released or re-leased) holds a stale generation.
+    ``None`` keeps the pre-fencing behaviour for callers that do not pass one.
+    """
+    if generation is None or generation == job.get("_claim_generation", 0):
+        return True
+    logger.warning(
+        "job_claim_stale job_id=%s action=%s claim_generation=%s current_generation=%s",
+        job.get("id"),
+        action,
+        generation,
+        job.get("_claim_generation", 0),
+    )
+    return False
+
+
+@_with_jobs_lock
 def lease_job(
     worker_id: str,
     job_types: list[str],
@@ -1510,6 +1552,11 @@ def lease_job(
     ``WORKER_MAX_CONCURRENT_VIDEO_JOBS_PER_TENANT``). Jobs whose independent
     ``deadline_at`` has already elapsed are failed without consuming a tenant
     concurrency slot or blocking other tenants.
+
+    The returned job carries ``_claim_generation`` (internal; stripped from
+    the public job view): pass it back to :func:`complete_job`,
+    :func:`fail_job`, :func:`report_job_progress` and :func:`heartbeat_job`
+    so writes from a superseded claim are ignored.
     """
     global _lease_seq
     lease_seconds = float(lease_duration)
@@ -1587,6 +1634,7 @@ def lease_job(
     chosen["heartbeat_at"] = current_iso
     chosen["lease_duration_seconds"] = lease_seconds
     chosen.pop("processing_state", None)
+    chosen["_claim_generation"] = chosen.get("_claim_generation", 0) + 1
     _open_attempt(chosen, worker_id)
     if chosen.get("type") in EXPENSIVE_VIDEO_JOB_TYPES:
         _lease_seq += 1
@@ -1596,25 +1644,28 @@ def lease_job(
     return leased
 
 
+@_with_jobs_lock
 def heartbeat_job(
     job_id: int,
     progress: float | None = None,
     lease_duration: int = 300,
     *,
     now: datetime | None = None,
+    generation: int | None = None,
 ) -> None:
     """Record a heartbeat against an in-memory job lease.
 
     The heartbeat only extends the lease. Progress is reported separately via
     :func:`report_job_progress`; ``progress`` is accepted for backwards
     compatibility and ignored so a heartbeat never overwrites real progress.
+    A heartbeat from a stale claim ``generation`` is ignored.
     """
     del progress
     lease_seconds = float(lease_duration)
     if lease_seconds <= 0:
         raise ValueError("lease_duration must be positive")
     job = _JOBS.get(job_id)
-    if job and job.get("status") == "running":
+    if job and job.get("status") == "running" and _claim_is_current(job, generation, "heartbeat"):
         current = now if now is not None else datetime.now(timezone.utc)
         if current.tzinfo is None:
             current = current.replace(tzinfo=timezone.utc)
@@ -1688,6 +1739,7 @@ def get_job_heartbeat_state(
     }
 
 
+@_with_jobs_lock
 def reclaim_stale_jobs(
     *,
     now: datetime | None = None,
@@ -1718,6 +1770,9 @@ def reclaim_stale_jobs(
         _close_attempt(job, ATTEMPT_RELEASED, STALE_HEARTBEAT_REASON)
         job["status"] = "pending"
         job.pop("worker_id", None)
+        # Reclaiming releases the claim: fence late writes from the
+        # worker whose heartbeat went stale.
+        job["_claim_generation"] = job.get("_claim_generation", 0) + 1
         job["processing_state"] = {
             "reason": STALE_HEARTBEAT_REASON,
             "retryable": True,
@@ -1745,6 +1800,7 @@ JOB_PROGRESS_PHASE_MAX_LENGTH = 64
 TERMINAL_JOB_STATUSES = frozenset({"completed", "failed", "cancelled"})
 
 
+@_with_jobs_lock
 def report_job_progress(
     job_id: int,
     phase: str,
@@ -1752,6 +1808,7 @@ def report_job_progress(
     *,
     stage_revision: int | None = None,
     now: float | None = None,
+    generation: int | None = None,
 ) -> bool:
     """Record ``{"phase", "percent"}`` progress for a running job.
 
@@ -1761,10 +1818,13 @@ def report_job_progress(
     non-negative integer and is enforced monotonically so late updates from a
     completed stage are rejected regardless of wall-clock ordering. Updates are
     throttled to at most one per ``JOB_PROGRESS_MIN_INTERVAL_SECONDS`` per job,
-    and only running jobs are updated. Returns True when the update was stored.
+    and only running jobs are updated; an update from a stale claim
+    ``generation`` is ignored. Returns True when the update was stored.
     """
     job = _JOBS.get(job_id)
     if not job or job.get("status") != "running":
+        return False
+    if not _claim_is_current(job, generation, "progress"):
         return False
     if not isinstance(phase, str) or not phase.strip():
         raise ValueError("progress phase must be a non-empty string")
@@ -1797,24 +1857,40 @@ def report_job_progress(
     return True
 
 
-def complete_job(job_id: int, result: Any = None) -> None:
-    """Mark an in-memory job completed (closing its current attempt). Terminal jobs are never modified."""
+@_with_jobs_lock
+def complete_job(job_id: int, result: Any = None, *, generation: int | None = None) -> bool:
+    """Mark an in-memory job completed (closing its current attempt).
+
+    Terminal jobs are never modified. With ``generation``, the result is
+    committed only if that claim is still the current one and still running,
+    so a replaced worker cannot overwrite a newer result. Returns True when
+    the result was committed.
+    """
     job = _JOBS.get(job_id)
-    if not job or job.get("status") in TERMINAL_JOB_STATUSES:
-        return
+    if not job or not _claim_is_current(job, generation, "complete"):
+        return False
+    if generation is not None and job.get("status") != "running":
+        # The claim was already released: a late result must not overwrite it.
+        logger.warning("job_claim_settled job_id=%s status=%s", job_id, job.get("status"))
+        return False
+    if job.get("status") in TERMINAL_JOB_STATUSES:
+        return False
     _close_attempt(job, ATTEMPT_COMPLETED)
     job["status"] = "completed"
     job["result"] = result
     job["completed_at"] = datetime.now(timezone.utc).isoformat()
+    return True
 
 
+@_with_jobs_lock
 def fail_job(
     job_id: int,
     error: str,
     *,
     is_fatal: bool = False,
     reason: str | None = None,
-) -> None:
+    generation: int | None = None,
+) -> bool:
     """Mark an in-memory job failed (fatal) or pending for retry.
 
     The current attempt is closed as ``"failed"`` (fatal) or ``"released"``
@@ -1823,10 +1899,21 @@ def fail_job(
     never copied into the history. Terminal jobs (completed, failed, cancelled)
     are never transitioned back to pending or running, and cancellation is
     never counted in ``retry_count``.
+
+    A retryable failure releases the claim and bumps ``_claim_generation``,
+    which fences any late write from the worker that held it. With
+    ``generation``, a failure reported by a stale claim, or for a job that is
+    no longer running, is ignored. Returns True when the job was updated.
     """
     job = _JOBS.get(job_id)
-    if not job or job.get("status") in TERMINAL_JOB_STATUSES:
-        return
+    if not job or not _claim_is_current(job, generation, "fail"):
+        return False
+    if generation is not None and job.get("status") != "running":
+        # Never turn a released claim's job back into pending from a late write.
+        logger.warning("job_claim_settled job_id=%s status=%s", job_id, job.get("status"))
+        return False
+    if job.get("status") in TERMINAL_JOB_STATUSES:
+        return False
     _close_attempt(job, ATTEMPT_FAILED if is_fatal else ATTEMPT_RELEASED, reason)
     job["error"] = sanitize_job_error(error)
     job["failed_at"] = datetime.now(timezone.utc).isoformat()
@@ -1838,6 +1925,8 @@ def fail_job(
         job.pop("worker_id", None)
         job.pop("_stage_revision", None)
         job.pop("_progress_at", None)
+        job["_claim_generation"] = job.get("_claim_generation", 0) + 1
+    return True
 
 
 def get_job_queue_metrics() -> dict[str, Any]:

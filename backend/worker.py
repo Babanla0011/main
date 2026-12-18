@@ -107,20 +107,20 @@ def process_embed(job: dict) -> dict:
     if not input_path.exists():
         raise RuntimeError(f"Input video file missing for job {job_id}")
         
-    report_job_progress(job_id, "hashing_source", stage_revision=1)
+    report_job_progress(job_id, "hashing_source", stage_revision=1, generation=job.get("_claim_generation"))
     source_hash = sha256_file(input_path)
 
     def on_frame(frames_done: int, frames_total: int | None) -> None:
         percent = (frames_done / frames_total * 100.0) if frames_total else None
-        report_job_progress(job_id, "embedding", percent, stage_revision=2)
+        report_job_progress(job_id, "embedding", percent, stage_revision=2, generation=job.get("_claim_generation"))
 
     embed_metadata(input_path, output_path, metadata, progress_callback=on_frame)
 
-    report_job_progress(job_id, "hashing_output", stage_revision=3)
+    report_job_progress(job_id, "hashing_output", stage_revision=3, generation=job.get("_claim_generation"))
     embedded_hash = sha256_file(output_path)
     metadata_hash = canonical_metadata_hash(metadata)
 
-    report_job_progress(job_id, "recording", stage_revision=4)
+    report_job_progress(job_id, "recording", stage_revision=4, generation=job.get("_claim_generation"))
     db_event = insert_proof_event(
         event_type="embed",
         file_name=normalize_filename(filename),
@@ -183,7 +183,7 @@ def process_silent_witness(job: dict) -> dict:
     credential_secret = payload["credential_secret"]
     nullifier_secret = payload["nullifier_secret"]
 
-    report_job_progress(job["id"], "generating_proof", stage_revision=1)
+    report_job_progress(job["id"], "generating_proof", stage_revision=1, generation=job.get("_claim_generation"))
     proof = generate_silent_witness(
         video_hash,
         credential_secret,
@@ -196,9 +196,9 @@ def process_verify_tx(job: dict) -> dict:
     """Reconcile a single registration tx enqueued at proof registration time."""
     return process_verify_tx_job(job.get("payload") or {})
 
-def heartbeat_loop(job_id: int, stop_event: threading.Event):
+def heartbeat_loop(job_id: int, stop_event: threading.Event, generation: int | None = None):
     while not stop_event.is_set():
-        heartbeat_job(job_id, lease_duration=300)
+        heartbeat_job(job_id, lease_duration=300, generation=generation)
         stop_event.wait(60)
 
 def tx_verification_loop(stop_event: threading.Event):
@@ -378,15 +378,19 @@ def run_worker(
             job_id = job["id"]
             job_type = job["type"]
             job_deadline = _parse_iso_utc(job.get("deadline_at"))
+            # Writes from this claim carry its generation, so they are ignored
+            # once the job has been released or re-leased (see db._claim_is_current).
+            generation = job.get("_claim_generation")
+            claim = {"generation": generation} if generation is not None else {}
             LOGGER.info(f"Leased job {job_id} of type {job_type}")
 
             hb_stop_event = threading.Event()
-            hb_thread = threading.Thread(target=heartbeat_loop, args=(job_id, hb_stop_event))
+            hb_thread = threading.Thread(target=heartbeat_loop, args=(job_id, hb_stop_event, generation))
             hb_thread.start()
 
             deadline_exceeded = threading.Event()
 
-            def _execute_job():
+            def _execute_job(claim=claim):
                 try:
                     if job_type == "embed":
                         res = process_embed(job)
@@ -406,7 +410,7 @@ def run_worker(
                         )
                         mark_job_cancelled(job_id)
                     else:
-                        complete_job(job_id, res)
+                        complete_job(job_id, res, **claim)
                         LOGGER.info(f"Completed job {job_id}")
                 except JobCancelledError as err:
                     LOGGER.info(f"Cancelled job {job_id}: {sanitize_exception_text(err)}")
@@ -424,7 +428,7 @@ def run_worker(
                         is_fatal = isinstance(err, ValueError) and job_type != "verify_tx"
                         if job_type == "verify_tx":
                             is_fatal = isinstance(err, ValueError)
-                        fail_job(job_id, safe_message, is_fatal=is_fatal, reason=type(err).__name__)
+                        fail_job(job_id, safe_message, is_fatal=is_fatal, reason=type(err).__name__, **claim)
                 finally:
                     hb_stop_event.set()
                     hb_thread.join()
@@ -454,7 +458,7 @@ def run_worker(
                             "cryptographic_failure": False,
                         },
                     )
-                    fail_job(job_id, "Processing deadline exceeded", is_fatal=True, reason=DEADLINE_EXCEEDED_REASON)
+                    fail_job(job_id, "Processing deadline exceeded", is_fatal=True, reason=DEADLINE_EXCEEDED_REASON, **claim)
                     break
                 if stop_event.is_set() and work_thread.is_alive():
                     work_thread.join(timeout=grace_period_seconds)
@@ -468,6 +472,7 @@ def run_worker(
                             "Worker shutdown grace period exceeded",
                             is_fatal=False,
                             reason="shutdown_grace_exceeded",
+                            **claim,
                         )
                     break
 
