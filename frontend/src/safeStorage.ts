@@ -143,6 +143,9 @@ const TIERS = new Set(['silent', 'source', 'seal'])
  * - selectedTier: the active public identity-tier selection
  * - vaultRecoveryRehearsed: whether the one-time vault recovery rehearsal has completed
  *
+ * Vault backup export destinations and encrypted backup payloads are never persisted
+ * in `safeStorage`; destinations must be explicitly selected by the user per export.
+ *
  * Everything else is excluded by construction. In particular, seeds, proof
  * witnesses, generated proofs, and raw private inputs must remain in memory.
  * 

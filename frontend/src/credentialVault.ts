@@ -515,6 +515,126 @@ async function verifyStagedEnvelope(
   }
 }
 
+export const VAULT_EXPORT_DESTINATIONS = ['file-download', 'encrypted-clipboard'] as const
+export type VaultExportDestination = (typeof VAULT_EXPORT_DESTINATIONS)[number]
+
+export interface VaultBackupCompatibilityMetadata {
+  envelopeVersion: number
+  compatible: boolean
+  compatibilityNote: string
+  kdf: 'PBKDF2-SHA256'
+  kdfIterations: number
+  cipher: 'AES-256-GCM'
+  saltBytes: number
+  ivBytes: number
+  ciphertextBytes: number
+  encryptedPayloadBytes: number
+  containsSecretsInPreview: false
+}
+
+export type VaultBackupPreviewErrorCode =
+  | 'NO_VAULT'
+  | 'CORRUPTED_ENVELOPE'
+  | 'UNSUPPORTED_VERSION'
+  | 'INVALID_ENVELOPE_FIELDS'
+
+export type VaultBackupPreviewResult =
+  | {
+      ok: true
+      metadata: VaultBackupCompatibilityMetadata
+      requiresDestinationSelection: true
+    }
+  | {
+      ok: false
+      code: VaultBackupPreviewErrorCode
+      message: string
+      envelopeVersion?: number
+    }
+
+export type VaultExportErrorCode = VaultBackupPreviewErrorCode | 'DESTINATION_REQUIRED' | 'INVALID_DESTINATION'
+
+export type VaultExportResult =
+  | {
+      ok: true
+      destination: VaultExportDestination
+      serializedEnvelope: string
+      metadata: VaultBackupCompatibilityMetadata
+    }
+  | {
+      ok: false
+      code: VaultExportErrorCode
+      message: string
+    }
+
+export function isVaultExportDestination(value: unknown): value is VaultExportDestination {
+  return typeof value === 'string' && (VAULT_EXPORT_DESTINATIONS as readonly string[]).includes(value)
+}
+
+function previewFailure(rawEnvelope: string, err: unknown): VaultBackupPreviewResult {
+  const message = err instanceof Error ? err.message : 'Vault envelope is invalid.'
+  if (err instanceof VaultEnvelopeSizeError) {
+    return { ok: false, code: 'INVALID_ENVELOPE_FIELDS', message }
+  }
+  if (message.startsWith('Vault corrupted: unable to parse') || message.includes('envelope must be an object')) {
+    return { ok: false, code: 'CORRUPTED_ENVELOPE', message }
+  }
+  // Size was already bounded by parseVaultEnvelope, so a second parse is cheap.
+  let version: number | undefined
+  try {
+    const v = (JSON.parse(rawEnvelope) as { v?: unknown }).v
+    version = typeof v === 'number' && Number.isInteger(v) ? v : undefined
+  } catch {
+    version = undefined
+  }
+  if (message.startsWith('Unsupported vault version')) {
+    return version === undefined
+      ? { ok: false, code: 'INVALID_ENVELOPE_FIELDS', message: 'Vault envelope is missing a valid integer version.' }
+      : { ok: false, code: 'UNSUPPORTED_VERSION', message, envelopeVersion: version }
+  }
+  return { ok: false, code: 'INVALID_ENVELOPE_FIELDS', message, ...(version !== undefined ? { envelopeVersion: version } : {}) }
+}
+
+/**
+ * Builds a nonsecret backup export preview from a serialized vault envelope.
+ * Uses the same size and format validation as import/unlock. Never decrypts or
+ * exposes `salt`, `iv`, `ct`, passphrases, or credential seeds.
+ */
+export function buildVaultBackupPreview(rawEnvelope: string | null): VaultBackupPreviewResult {
+  if (!rawEnvelope) {
+    return { ok: false, code: 'NO_VAULT', message: 'No encrypted credential vault is stored on this device.' }
+  }
+
+  let envelope: VaultEnvelope
+  try {
+    envelope = parseVaultEnvelope(rawEnvelope)
+  } catch (err) {
+    return previewFailure(rawEnvelope, err)
+  }
+
+  const note =
+    envelope.v === VAULT_VERSION
+      ? `Compatible with Harpocrates Credential Vault v${VAULT_VERSION} (PBKDF2-SHA256 + AES-256-GCM).`
+      : `Legacy vault v${envelope.v}; restorable and migrated to v${VAULT_VERSION} on unlock (PBKDF2-SHA256 + AES-256-GCM).`
+
+  return {
+    ok: true,
+    requiresDestinationSelection: true,
+    metadata: {
+      envelopeVersion: envelope.v,
+      compatible: true,
+      compatibilityNote: note,
+      kdf: 'PBKDF2-SHA256',
+      kdfIterations: PBKDF2_ITERATIONS,
+      cipher: 'AES-256-GCM',
+      saltBytes: envelope.salt.length / 2,
+      ivBytes: envelope.iv.length / 2,
+      ciphertextBytes: envelope.ct.length / 2,
+      encryptedPayloadBytes: new TextEncoder().encode(rawEnvelope).byteLength,
+      containsSecretsInPreview: false,
+    },
+  }
+}
+
 /** Default storage: window.localStorage, resolved on each call so test doubles apply. */
 const browserLocalStorage: SafeStorageLike = {
   getItem: (key) => window.localStorage.getItem(key),
@@ -690,6 +810,42 @@ export class CredentialVault {
     } finally {
       zeroSeeds(isolated.seeds)
     }
+  }
+
+  /**
+   * Returns envelope version and nonsecret compatibility metadata for the
+   * currently stored encrypted vault without decrypting or unlocking it.
+   */
+  getBackupExportPreview(): VaultBackupPreviewResult {
+    return buildVaultBackupPreview(this.read(VAULT_STORAGE_KEY, 'getBackupExportPreview'))
+  }
+
+  /**
+   * Prepares the encrypted vault envelope for export only after an explicit
+   * destination has been selected by the user.
+   */
+  prepareEncryptedBackupExport(destination: VaultExportDestination | null | undefined): VaultExportResult {
+    if (destination === null || destination === undefined || (destination as string) === '') {
+      return {
+        ok: false,
+        code: 'DESTINATION_REQUIRED',
+        message: 'Explicit user selection of an encrypted export destination is required.',
+      }
+    }
+    if (!isVaultExportDestination(destination)) {
+      return {
+        ok: false,
+        code: 'INVALID_DESTINATION',
+        message: `Unsupported encrypted export destination: ${String(destination)}.`,
+      }
+    }
+
+    const stored = this.read(VAULT_STORAGE_KEY, 'prepareEncryptedBackupExport')
+    const preview = buildVaultBackupPreview(stored)
+    if (!preview.ok) {
+      return { ok: false, code: preview.code, message: preview.message }
+    }
+    return { ok: true, destination, serializedEnvelope: stored as string, metadata: preview.metadata }
   }
 
   /** Return the stored, validated encrypted envelope. Throws when the vault is empty. */
