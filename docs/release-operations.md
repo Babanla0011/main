@@ -62,6 +62,54 @@ delete, rewrite, or select a canonical implementation. Test and spec imports are
 excluded from the active-import list. The report includes source paths and
 symbol names only, not implementation text or protocol data.
 
+## Cross-layer protocol compatibility
+
+[`release/protocol-compatibility.json`](../release/protocol-compatibility.json)
+binds the API, CLI, circuit, and contract schema versions to the release
+baseline in `release/compatibility-manifest.json`. Each layer records the
+identity that matters to its consumers:
+
+| Layer | Recorded identity |
+| :--- | :--- |
+| `api` | Backend `api_version` and the SHA-256 of the generated OpenAPI schema |
+| `cli` | CLI package version and the proof-manifest version it emits |
+| `circuit` | Circuit version, input-schema version, and input-schema digest |
+| `contract` | Registry interface version, compatibility-descriptor version, accepted verifier-input versions, and the circuit version the verifier expects |
+
+```bash
+python3 devx/protocol_compatibility.py --check
+python3 -m unittest discover -s devx -p 'test_protocol_compatibility.py' -v
+```
+
+The check recomputes every layer from the checked-out tree and fails when a
+recorded value drifts, when the baseline no longer matches the release manifest,
+or when the layers disagree with each other (for example a circuit version
+outside the contract's accepted window). It is offline and reads no
+credentials, witnesses, proofs, or production endpoints, so a mixed-layer
+combination is rejected before packaging or deployment. Regenerate the manifest
+only as part of a reviewed baseline change:
+
+```bash
+python3 devx/protocol_compatibility.py --write
+```
+
+## Portable source paths
+
+Portable releases must check out identically on case-insensitive filesystems
+(macOS APFS/HFS+, Windows NTFS). The case-collision gate reads the git index and
+reports every group of tracked paths that would collide after Unicode NFC
+normalization and case folding:
+
+```bash
+python3 devx/check_case_collisions.py
+python3 -m unittest discover -s devx -p 'test_check_case_collisions.py' -v
+```
+
+Output is deterministic on every host: groups are ordered by normalized key and
+each group's paths are sorted. The command exits `1` when a collision exists, so
+the release gate stops before packaging. Use `--paths-from` with a
+NUL/newline-delimited file to check a synthetic list without a git checkout.
+
 ## Synthetic media fixtures
 
 Generate synthetic video locally for API, interoperability, or packaging
