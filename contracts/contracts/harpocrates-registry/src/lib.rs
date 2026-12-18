@@ -2982,11 +2982,7 @@ impl HarpocratesRegistry {
         );
     }
 
-    pub fn accept_admin_with_revision(
-        env: Env,
-        pending_admin: Address,
-        expected_revision: u32,
-    ) {
+    pub fn accept_admin_with_revision(env: Env, pending_admin: Address, expected_revision: u32) {
         let current_revision = Self::get_role_revision(env.clone());
         if expected_revision != current_revision {
             panic_with_error!(&env, RegistryError::RoleConflict);
@@ -8642,7 +8638,11 @@ fn require_issuer_role_available(env: &Env, issuer: &Address) {
 /// re-proposal is preserved without side effects. Panics with `RoleConflict` when
 /// a different active nominee is queued for the current authority revision. An
 /// expired invitation can no longer be accepted and is treated as replaceable.
-fn admin_proposal_already_queued(env: &Env, pending_admin: &Address, current_revision: u32) -> bool {
+fn admin_proposal_already_queued(
+    env: &Env,
+    pending_admin: &Address,
+    current_revision: u32,
+) -> bool {
     let Some(existing) = HarpocratesRegistry::get_pending_admin(env.clone()) else {
         return false;
     };

@@ -63,7 +63,7 @@ jobs:
       - name: Check documented contributor commands
         run: python3 devx/check_contributor_commands.py
       - name: Install backend dependencies
-        run: python3 -m pip install --requirement backend/requirements.txt
+        run: python3 -m pip install --requirement backend/requirements.txt --requirement backend/requirements-dev.txt
       - name: Verify manifest and digests
         run: python3 devx/release_guard.py
       - name: Verify cross-layer protocol compatibility

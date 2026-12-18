@@ -18,6 +18,17 @@ CLI = Path(__file__).resolve().parent / "release_review_bundle.py"
 MANIFEST = ROOT / "release" / "compatibility-manifest.json"
 
 
+def _drifted_manifest(directory: str) -> Path:
+    """Copy the release manifest with one artifact digest altered, so the
+    release guard fails and the bundle must report missing evidence even when
+    the checked-out tree itself is fully consistent."""
+    manifest = json.loads(MANIFEST.read_text(encoding="utf-8"))
+    manifest["artifacts"][0]["sha256"] = "0" * 64
+    path = Path(directory) / "compatibility-manifest.json"
+    path.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+    return path
+
+
 class ReleaseReviewBundleTest(unittest.TestCase):
     def test_bundle_generates_and_validates(self) -> None:
         proc = subprocess.run(
@@ -41,13 +52,14 @@ class ReleaseReviewBundleTest(unittest.TestCase):
         self.assertIn("all_source_digests", bundle)
 
     def test_bundle_has_explicit_missing_evidence(self) -> None:
-        proc = subprocess.run(
-            [sys.executable, str(CLI)],
-            cwd=str(ROOT),
-            capture_output=True,
-            text=True,
-            check=False,
-        )
+        with tempfile.TemporaryDirectory() as tmp:
+            proc = subprocess.run(
+                [sys.executable, str(CLI), "--manifest", str(_drifted_manifest(tmp))],
+                cwd=str(ROOT),
+                capture_output=True,
+                text=True,
+                check=False,
+            )
         bundle = json.loads(proc.stdout)
         self.assertIsInstance(bundle["missing_evidence"], list)
         self.assertGreater(len(bundle["missing_evidence"]), 0)
@@ -87,7 +99,8 @@ class ReleaseReviewBundleTest(unittest.TestCase):
         self.assertTrue(any(item["reason"] == "layer check skipped" for item in built["missing_evidence"]))
 
     def test_validation_rejects_pass_with_missing_evidence(self) -> None:
-        built = bundle_module.build_bundle(MANIFEST)
+        with tempfile.TemporaryDirectory() as tmp:
+            built = bundle_module.build_bundle(_drifted_manifest(tmp))
         tampered = copy.deepcopy(built)
         tampered["status"] = "pass"
         with self.assertRaisesRegex(bundle_module.BundleError, "missing evidence"):
@@ -120,13 +133,14 @@ class ReleaseReviewBundleTest(unittest.TestCase):
             self.assertEqual(json.dumps(loaded, sort_keys=True), json.dumps(bundle, sort_keys=True))
 
     def test_check_flag_fails_on_missing_evidence(self) -> None:
-        proc = subprocess.run(
-            [sys.executable, str(CLI), "--check", "--stable"],
-            cwd=str(ROOT),
-            capture_output=True,
-            text=True,
-            check=False,
-        )
+        with tempfile.TemporaryDirectory() as tmp:
+            proc = subprocess.run(
+                [sys.executable, str(CLI), "--check", "--stable", "--manifest", str(_drifted_manifest(tmp))],
+                cwd=str(ROOT),
+                capture_output=True,
+                text=True,
+                check=False,
+            )
         self.assertEqual(proc.returncode, 1)
         self.assertIn("release review bundle check failed", proc.stderr)
 
