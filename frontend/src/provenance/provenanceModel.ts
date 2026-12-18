@@ -51,7 +51,7 @@ export type ProvenanceRecord = {
   }
   links: {
     transaction: string | null
-    contract: string
+    contract: string | null
   }
   mismatches: ProvenanceMismatch[]
   staleness: ProvenanceStaleness
@@ -69,6 +69,7 @@ type BuildProvenanceInput = {
   method: string
   /** Result of `get_open_dispute_count`; `null`/omitted when unknown. */
   openDisputeCount?: number | null
+  circuitVersion?: number | string | null
   fetchedAt?: Date
 }
 
@@ -115,10 +116,10 @@ export function buildProvenanceRecord(input: BuildProvenanceInput): ProvenanceRe
       sourceHash: input.manifest.sourceHash,
     },
     links: {
-      transaction: input.transactionHash
+      transaction: network && input.transactionHash
         ? transactionExplorerUrl(network, input.transactionHash)
         : null,
-      contract: contractExplorerUrl(network, input.manifest.contractId),
+      contract: network ? contractExplorerUrl(network, input.manifest.contractId) : null,
     },
     mismatches,
     staleness,

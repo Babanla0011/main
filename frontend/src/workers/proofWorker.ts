@@ -19,6 +19,11 @@ function zero(buf: ArrayBuffer) {
   new Uint8Array(buf).fill(0)
 }
 
+function zeroInput(input: TransferableProofInput) {
+  zero(input.credentialSecret)
+  zero(input.nullifierSecret)
+}
+
 async function handleGenerate(requestId: string, input: TransferableProofInput) {
   if (activeRequestId !== null) {
     post({ type: 'ERROR', requestId, code: 'BUSY', message: 'A proof is already being generated.' })

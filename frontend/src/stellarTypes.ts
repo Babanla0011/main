@@ -101,6 +101,8 @@ export type ChainProofRecord = {
   expiresAt: number | null
   source: string | null
   issuer: string | null
+  /** Registry proof id, when the read path provides it (#911 envelope check). */
+  proofId?: string
 }
 
 export type ProofHistoryAction = 1 | 2 | 3 | 4 | 5 | 6
@@ -159,6 +161,13 @@ export type RegistryMethod =
   | 'get_schema'
   | 'get_verifier_state'
   | 'get_open_dispute_count'
+  | 'get_proof'
+  | 'verify_proof'
+  | 'expire_proof'
+  | 'correct_proof'
+  | 'open_dispute'
+  | 'respond_dispute'
+  | 'get_dispute'
 
 export type ScopedProofScope = {
   /** Field element derived from the scope string (SHA-256 mod BN254). */

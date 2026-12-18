@@ -272,7 +272,7 @@ export function useVerification(): UseVerificationReturn {
       // Compare the on-chain metadata envelope (if bound) with the extracted
       // metadata hash. An absent envelope is not an error and preserves the
       // existing behaviour. A mismatch is a distinct, tamper-signalling error.
-      const proofId = onChain?.proofId ?? onChain ? onChain.prooofId : undefined
+      const proofId = onChain?.proofId
       const envelope = proofId
         ? await (async () => {
             try {
@@ -369,21 +369,105 @@ export function useVerification(): UseVerificationReturn {
     }
   }, [])
 
+  /**
+   * Local-only verification: hash + extract + structural/binding checks.
+   * Never touches verificationService (no stego API, no NeonDB, no RPC), never
+   * queries events or chain state, and never produces a trust confirmation.
+   */
+  const runOfflineVerify = useCallback(async (file: File, seq: number, signal: AbortSignal) => {
+    // Validate synchronously before any expensive work
+    const validated = validateFile(file)
+    if (!validated.ok) {
+      if (seq !== seqRef.current) return
+      setStatus('error')
+      setErrorCode(validated.code)
+      setVerifyResult(SAFE_MESSAGES[validated.code])
+      // keep hash empty so UI does not show stale hash for rejected input
+      return
+    }
+
+    setStatus('hashing')
+    setErrorCode(null)
+    setVerifyResult('Hashing evidence locally…')
+    setChainProof(null)
+    setEvents([])
+
+    let videoHash: string
+    try {
+      const { sha256 } = await import('../utils')
+      // Allow early abort before reading
+      if (signal.aborted) throw new DOMException('Aborted', 'AbortError')
+      const buffer = await file.arrayBuffer()
+      if (signal.aborted) throw new DOMException('Aborted', 'AbortError')
+      videoHash = await sha256(buffer)
+      if (signal.aborted) throw new DOMException('Aborted', 'AbortError')
+      if (seq !== seqRef.current) return
+      setVerifyHash(videoHash)
+    } catch (error) {
+      if (isAbortError(error) || signal.aborted) {
+        if (seq !== seqRef.current) return
+        setStatus('cancelled')
+        setErrorCode('CANCELLED')
+        setVerifyResult(SAFE_MESSAGES.CANCELLED)
+        return
+      }
+      if (seq !== seqRef.current) return
+      setStatus('error')
+      setErrorCode('INVALID_EVIDENCE')
+      setVerifyResult(SAFE_MESSAGES.INVALID_EVIDENCE)
+      return
+    }
+
+    setStatus('verifying')
+    setVerifyResult('Inspecting evidence locally…')
+
+    try {
+      const { verifyOffline } = await import('../offlineVerification')
+      if (signal.aborted) throw new DOMException('Aborted', 'AbortError')
+      const result = await verifyOffline(file, { signal })
+      if (seq !== seqRef.current) return
+
+      if (result.outcome === 'cancelled') {
+        setStatus('cancelled')
+        setErrorCode('CANCELLED')
+        setVerifyResult(result.message)
+        return
+      }
+      if (result.outcome === 'verified-local') {
+        setStatus('success')
+        setErrorCode(null)
+        setVerifyResult(result.message)
+        return
+      }
+      if (result.errorCode) {
+        setStatus('error')
+        setErrorCode(result.errorCode)
+        setVerifyResult(result.message)
+        return
+      }
+      setStatus('error')
+      setErrorCode('VERIFICATION_FAILED')
+      setVerifyResult(SAFE_MESSAGES.VERIFICATION_FAILED)
+    } catch (error) {
+      if (isAbortError(error) || signal.aborted) {
+        if (seq !== seqRef.current) return
+        setStatus('cancelled')
+        setErrorCode('CANCELLED')
+        setVerifyResult(SAFE_MESSAGES.CANCELLED)
+        return
+      }
+      if (seq !== seqRef.current) return
+      setStatus('error')
+      setErrorCode('DEPENDENCY_UNAVAILABLE')
+      setVerifyResult(SAFE_MESSAGES.DEPENDENCY_UNAVAILABLE)
+    }
+  }, [])
+
   const verifyEvidence = useCallback(async (file: File | null, walletAddress?: string) => {
     if (!file) {
       setStatus('error')
       setErrorCode('EMPTY_INPUT')
       setVerifyResult(SAFE_MESSAGES.EMPTY_INPUT)
-      return
-    }
-    // Offline mode is a separate code path that never touches the network.
-    if (offlineRef.current) {
-      const { runOfflineVerification } = await import('../offlineVerification')
-      const result = await runOfflineVerification(file)
-      setVerifyHash(result.videoHash)
-      setVerifyResult(result.message)
-      setStatus(result.ok ? 'success' : 'error')
-      setErrorCode(result.ok ? null : result.code)
       return
     }
     abortRef.current?.abort()
@@ -392,8 +476,13 @@ export function useVerification(): UseVerificationReturn {
     const seq = seqRef.current + 1
     seqRef.current = seq
     lastFileRef.current = { file, wallet: walletAddress }
-    await runVerify(file, walletAddress, seq, controller.signal)
-  }, [runVerify])
+    // Offline mode is a separate code path that never touches the network.
+    if (offlineRef.current) {
+      await runOfflineVerify(file, seq, controller.signal)
+    } else {
+      await runVerify(file, walletAddress, seq, controller.signal)
+    }
+  }, [runVerify, runOfflineVerify])
 
   const retry = useCallback(async () => {
     const last = lastFileRef.current

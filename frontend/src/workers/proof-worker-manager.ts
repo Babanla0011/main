@@ -73,6 +73,7 @@ export class ProofWorkerManager {
       logger.info('Sending verify message', { id: messageId });
       // In a real implementation, this would post to the actual worker
       // this.worker?.postMessage(message);
+      void message // not posted until a real worker is wired (pinned by tests)
     });
   }
 
@@ -91,6 +92,7 @@ export class ProofWorkerManager {
     logger.info('Sending cancel message', { id: messageId });
     // In a real implementation, this would post to the actual worker
     // this.worker?.postMessage(message);
+    void message // not posted until a real worker is wired (pinned by tests)
   }
 
   getStatus(): WorkerStatus {

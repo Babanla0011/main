@@ -21,12 +21,16 @@ from db import (
 from envelope import canonical_metadata_hash
 from stego import StegoLimitExceededError, embed_metadata, extract_metadata, sha256_file
 from noir import generate_silent_witness
-from app import safe_filename, redact_metadata
 from app import normalize_filename, redact_metadata
 from config import load_config
 
 from storage import get_job_input_path, get_job_output_path, sweep_job_files
 from tx_verification import verify_transaction_status
+from registration_reconcile import (
+    default_min_confirmations,
+    process_verify_tx_job,
+    reconcile_pending_registrations,
+)
 from tracing import traced_job
 from chain_indexer import run_indexer_loop
 
@@ -269,6 +273,7 @@ def run_worker(
     indexer_thread.daemon = True
     indexer_thread.start()
 
+    last_sweep_time = time.time()
     while not stop_event.is_set():
         try:
             now_time = time.time()
