@@ -2,6 +2,8 @@ import {
   PROOF_WORKER_PROTOCOL_VERSION,
   type CSPPolicyConfig,
   type ProofWorkerMessage,
+  type ProofWorkerResourceAdmissionDecision,
+  type ProofWorkerResourceAdmissionInput,
   type ProofWorkerResponse,
   type WorkerProtocolVersionCheckResult,
   type WorkerStatus,
@@ -101,6 +103,7 @@ export function buildOfflineWorkerCapabilityReport(
     issues: Object.freeze(issues),
   });
 }
+import { evaluateProofWorkerResourceAdmission } from '../proofWorkerMemory';
 
 const logger = new ProofWorkerLogger({ enabled: true });
 const textEncoder = new TextEncoder();
@@ -576,6 +579,40 @@ export class ProofWorkerManager {
     return buildOfflineWorkerCapabilityReport({
       ...options,
       cspConfig: this.cspConfig,
+    });
+  }
+
+  getResourceAdmissionDecision(
+    options: Partial<ProofWorkerResourceAdmissionInput> = {}
+  ): ProofWorkerResourceAdmissionDecision {
+    const nav =
+      typeof navigator !== 'undefined'
+        ? (navigator as Navigator & { deviceMemory?: number })
+        : undefined;
+    const crossOriginIsolated =
+      options.crossOriginIsolated ??
+      (typeof globalThis.crossOriginIsolated === 'boolean'
+        ? globalThis.crossOriginIsolated
+        : false);
+    const hardwareConcurrency =
+      options.hardwareConcurrency !== undefined
+        ? options.hardwareConcurrency
+        : nav?.hardwareConcurrency ?? 1;
+    const deviceMemoryGB =
+      options.deviceMemoryGB !== undefined
+        ? options.deviceMemoryGB
+        : typeof nav?.deviceMemory === 'number'
+          ? nav.deviceMemory
+          : null;
+
+    return evaluateProofWorkerResourceAdmission({
+      usage: options.usage,
+      maxMemoryMB: options.maxMemoryMB ?? this.cspConfig.maxMemoryMB,
+      deviceMemoryGB,
+      crossOriginIsolated,
+      hardwareConcurrency,
+      activeTasks: options.activeTasks ?? this.messageHandlers.size,
+      maxConcurrentTasks: options.maxConcurrentTasks ?? 1,
     });
   }
 
