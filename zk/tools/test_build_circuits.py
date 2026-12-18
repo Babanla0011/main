@@ -7,6 +7,8 @@ Covers:
 - VK transformation for Soroban verifier (1764 -> 1760 bytes endian swap, 1760 passthrough, invalid lengths)
 - Artifact hex export for proof, public inputs, and verification key
 - Circuit compilation and prove workflows with mocked runner
+- Stable exit codes: user errors (missing tools, digest drift) are distinct from
+  compilation failures, and machine-readable error output does not leak env values
 """
 
 from __future__ import annotations
@@ -205,6 +207,46 @@ class TestToolchainChecks:
 
         with pytest.raises(bc.BuildError, match=r"bb not on PATH"):
             bc.check_toolchain(lock_path=sample_lock, runner=fake_runner)
+
+
+# ==============================================================================
+# Exit Code Classification Tests
+# ==============================================================================
+
+
+class TestExitCodeClassification:
+    """User errors (missing tools, digest drift) must map to distinct, stable
+    exit codes that differ from compilation failures."""
+
+    def test_missing_tool_maps_to_user_error_code(self, sample_lock: Path):
+        def fake_runner(cmd, **kwargs):
+            raise FileNotFoundError("not found")
+
+        with pytest.raises(bc.BuildError) as excinfo:
+            bc.check_toolchain(lock_path=sample_lock, runner=fake_runner)
+        assert excinfo.value.exit_code == bc.EXIT_MISSING_TOOL
+        assert excinfo.value.exit_code != bc.EXIT_FATAL
+
+    def test_version_drift_maps_to_drift_exit_code(self, sample_lock: Path):
+        def fake_runner(cmd, **kwargs):
+            if cmd[0] == "nargo":
+                return subprocess.CompletedProcess(cmd, 0, stdout="nargo version = 0.31.0\n", stderr="")
+            return subprocess.CompletedProcess(cmd, 0, stdout="0.87.0\n", stderr="")
+
+        with pytest.raises(bc.BuildError) as excinfo:
+            bc.check_toolchain(lock_path=sample_lock, runner=fake_runner)
+        assert excinfo.value.exit_code == bc.EXIT_DIGEST_DRIFT_CODE
+        assert excinfo.value.exit_code not in (bc.EXIT_OK, bc.EXIT_FATAL)
+
+    def test_exit_codes_are_distinct_and_stable(self):
+        codes = {bc.EXIT_OK, bc.EXIT_FATAL, bc.EXIT_MISSING_TOOL, bc.EXIT_DIGEST_DRIFT_CODE}
+        assert len(codes) == 4
+        assert bc.EXIT_OK == 0
+
+
+# ==============================================================================
+# Export Tests
+# ==============================================================================
 
 
 # ==============================================================================
