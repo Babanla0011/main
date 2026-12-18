@@ -170,6 +170,8 @@ describe('useVerification – metadata envelope comparison', () => {
       createdAt: '1000',
       source: null,
       issuer: null,
+      // The envelope is keyed by the registry proof id (#911).
+      proofId: 'd'.repeat(64),
     })
     vm.getMetadataEnvelope.mockResolvedValue({
       version: 1,
@@ -196,6 +198,8 @@ describe('useVerification – metadata envelope comparison', () => {
       createdAt: '1000',
       source: null,
       issuer: null,
+      // The envelope is keyed by the registry proof id (#911).
+      proofId: 'd'.repeat(64),
     })
     vm.getMetadataEnvelope.mockResolvedValue({
       version: 1,
@@ -222,6 +226,8 @@ describe('useVerification – metadata envelope comparison', () => {
       createdAt: '1000',
       source: null,
       issuer: null,
+      // The envelope is keyed by the registry proof id (#911).
+      proofId: 'd'.repeat(64),
     })
     vm.getMetadataEnvelope.mockResolvedValue(null)
     const { result } = renderHook(() => useVerification())

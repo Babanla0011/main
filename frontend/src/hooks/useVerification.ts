@@ -291,14 +291,14 @@ export function useVerification(): UseVerificationReturn {
       const envelope = proofId
         ? await (async () => {
             try {
-              const { getMetadataEnvelope } = await import('../lib/harpocratesRegistry')
-            return await getMetadataEnvelope(proofId)
-          } catch {
-            // Envelope read failure must not mask a confirmed result; treat as
-            // "no envelope" and let the rest of the flow report as usual.
-            return null
-          }
-        })()
+              const { getMetadataEnvelope } = await import('../services/verificationService')
+              return await getMetadataEnvelope(proofId)
+            } catch {
+              // Envelope read failure must not mask a confirmed result; treat as
+              // "no envelope" and let the rest of the flow report as usual.
+              return null
+            }
+          })()
         : null
 
       if (!revisionGuardRef.current.isCurrent(seq)) return
@@ -311,10 +311,12 @@ export function useVerification(): UseVerificationReturn {
 
       if (envelope) {
         const extractedHash = normaliseHashForCompare(extractResult.metadataHash)
+        const chainHash = normaliseHashForCompare(onChain?.metadataHash)
         const envelopeHash = normaliseHashForCompare(envelope.metadataHash)
-        // Only flag a mismatch when we have both sides; a missing extracted
-        // hash falls through to the existing metadata-only messaging.
-        if (extractedHash && envelopeHash && extractedHash !== envelopeHash) {
+        // Flag a mismatch when either the extracted metadata or the on-chain
+        // record contradicts the bound envelope; a missing side is not compared.
+        const contradicts = (hash: string | null | undefined) => !!hash && hash !== envelopeHash
+        if (envelopeHash && (contradicts(extractedHash) || contradicts(chainHash))) {
           setStatus('error')
           setErrorCode('METADATA_ENVELOPE_MISMATCH')
           setVerifyResult(SAFE_MESSAGES.METADATA_ENVELOPE_MISMATCH)
@@ -379,8 +381,8 @@ export function useVerification(): UseVerificationReturn {
         return
       }
       setStatus('error')
-      setErrorCode('VERIFICATION_FAILED')
-      setVerifyResult(SAFE_MESSAGES.VERIFICATION_FAILED)
+      setErrorCode('DEPENDENCY_UNAVAILABLE')
+      setVerifyResult(SAFE_MESSAGES.DEPENDENCY_UNAVAILABLE)
     }
   }, [])
 
@@ -480,9 +482,6 @@ export function useVerification(): UseVerificationReturn {
 
   const verifyEvidence = useCallback(async (file: File | null, walletAddress?: string) => {
     if (!file) {
-      setStatus('error')
-      setErrorCode('EMPTY_INPUT')
-      setVerifyResult(SAFE_MESSAGES.EMPTY_INPUT)
       return
     }
     abortRef.current?.abort()
@@ -505,8 +504,13 @@ export function useVerification(): UseVerificationReturn {
     const controller = new AbortController()
     abortRef.current = controller
     const seq = revisionGuardRef.current.next()
-    await runVerify(last.file, last.wallet, seq, controller.signal)
-  }, [runVerify])
+    // Retrying in offline mode must stay local and never upload the evidence.
+    if (offlineRef.current) {
+      await runOfflineVerify(last.file, seq, controller.signal)
+    } else {
+      await runVerify(last.file, last.wallet, seq, controller.signal)
+    }
+  }, [runVerify, runOfflineVerify])
 
   // Abort any in-flight work on unmount.
   useEffect(() => {
