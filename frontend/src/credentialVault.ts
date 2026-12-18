@@ -70,6 +70,21 @@ export function getVaultFormatCompatibility(): VaultFormatCompatibilityDescripto
   return VAULT_FORMAT_COMPATIBILITY
 }
 
+const MIN_CIPHERTEXT_HEX_LENGTH = 32 // 16-byte AES-GCM authentication tag
+
+/**
+ * Maximum serialized UTF-8 byte size accepted for an encrypted vault envelope.
+ * Rejects oversized payloads before JSON parsing, hex decoding, or PBKDF2 key derivation.
+ */
+export const MAX_VAULT_ENVELOPE_BYTES = 16 * 1024 // 16 KiB
+
+/**
+ * Maximum decoded ciphertext size in bytes for a vault envelope.
+ * Checked against the hex length before decoding ciphertext or deriving keys.
+ */
+export const MAX_VAULT_CIPHERTEXT_BYTES = 4 * 1024 // 4 KiB
+const MAX_CIPHERTEXT_HEX_LENGTH = MAX_VAULT_CIPHERTEXT_BYTES * 2
+
 export interface VaultEnvelope {
   v: number
   salt: string // hex
@@ -80,6 +95,18 @@ export interface VaultEnvelope {
   iterations?: number
   hash?: string
   keyLengthBits?: number
+}
+
+export class VaultEnvelopeSizeError extends Error {
+  readonly actualBytes: number
+  readonly maxBytes: number
+
+  constructor(message: string, actualBytes: number, maxBytes: number) {
+    super(message)
+    this.name = 'VaultEnvelopeSizeError'
+    this.actualBytes = actualBytes
+    this.maxBytes = maxBytes
+  }
 }
 
 function assertHexField(value: unknown, fieldName: string, expectedBytes?: number): string {
@@ -139,7 +166,18 @@ export function validateVaultEnvelope(candidate: unknown): VaultEnvelope {
 
   const salt = assertHexField(record.salt, 'salt', VAULT_FORMAT_COMPATIBILITY.kdf.saltBytes)
   const iv = assertHexField(record.iv, 'iv', VAULT_FORMAT_COMPATIBILITY.cipher.ivBytes)
+  if (typeof record.ct === 'string' && record.ct.length > MAX_CIPHERTEXT_HEX_LENGTH) {
+    const actualCiphertextBytes = Math.ceil(record.ct.length / 2)
+    throw new VaultEnvelopeSizeError(
+      `Vault ciphertext exceeds maximum size of ${MAX_VAULT_CIPHERTEXT_BYTES} bytes (got ${actualCiphertextBytes} bytes)`,
+      actualCiphertextBytes,
+      MAX_VAULT_CIPHERTEXT_BYTES
+    )
+  }
   const ct = assertHexField(record.ct, 'ct')
+  if (ct.length < MIN_CIPHERTEXT_HEX_LENGTH) {
+    throw new Error('Vault corrupted: invalid ciphertext encoding')
+  }
 
   return {
     v: record.v,
@@ -152,6 +190,50 @@ export function validateVaultEnvelope(candidate: unknown): VaultEnvelope {
     ...(record.hash !== undefined ? { hash: record.hash as string } : {}),
     ...(record.keyLengthBits !== undefined ? { keyLengthBits: record.keyLengthBits as number } : {}),
   }
+}
+
+function assertVaultEnvelopeSize(serialized: string, maxEnvelopeBytes: number): void {
+  if (typeof serialized !== 'string') {
+    throw new Error('Vault corrupted: unable to parse envelope')
+  }
+
+  // Fast-path lower bound: UTF-8 byte length is always >= UTF-16 code-unit length.
+  if (serialized.length > maxEnvelopeBytes) {
+    throw new VaultEnvelopeSizeError(
+      `Vault envelope exceeds maximum size of ${maxEnvelopeBytes} bytes`,
+      serialized.length,
+      maxEnvelopeBytes
+    )
+  }
+
+  const byteLength = new TextEncoder().encode(serialized).byteLength
+  if (byteLength > maxEnvelopeBytes) {
+    throw new VaultEnvelopeSizeError(
+      `Vault envelope exceeds maximum size of ${maxEnvelopeBytes} bytes (got ${byteLength} bytes)`,
+      byteLength,
+      maxEnvelopeBytes
+    )
+  }
+}
+
+/**
+ * Parses and validates a serialized vault envelope, rejecting oversized inputs
+ * before JSON parsing, ciphertext decoding, or PBKDF2 key derivation.
+ */
+export function parseVaultEnvelope(
+  serialized: string,
+  maxEnvelopeBytes = MAX_VAULT_ENVELOPE_BYTES
+): VaultEnvelope {
+  assertVaultEnvelopeSize(serialized, maxEnvelopeBytes)
+
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(serialized)
+  } catch {
+    throw new Error('Vault corrupted: unable to parse envelope')
+  }
+
+  return validateVaultEnvelope(parsed)
 }
 
 function bufToHex(buffer: ArrayBuffer): string {
@@ -189,6 +271,49 @@ async function deriveKey(password: string, salt: ArrayBuffer): Promise<CryptoKey
   )
 }
 
+async function decryptEnvelope(
+  envelope: VaultEnvelope,
+  password: string
+): Promise<{ key: CryptoKey; seeds: SeedPair } | null> {
+  const salt = hexToBuf(envelope.salt)
+  const iv = hexToBuf(envelope.iv)
+  const ct = hexToBuf(envelope.ct)
+
+  try {
+    const key = await deriveKey(password, salt as unknown as ArrayBuffer)
+    const pt = await crypto.subtle.decrypt(
+      {
+        name: 'AES-GCM',
+        iv: iv as unknown as ArrayBuffer,
+      },
+      key,
+      ct as unknown as ArrayBuffer
+    )
+
+    const dec = new TextDecoder()
+    const seedsRaw = JSON.parse(dec.decode(pt)) as Partial<SeedPair> | null
+    if (
+      !seedsRaw ||
+      typeof seedsRaw !== 'object' ||
+      typeof seedsRaw.credentialSeed !== 'string' ||
+      typeof seedsRaw.nullifierSeed !== 'string'
+    ) {
+      return null
+    }
+
+    return {
+      key,
+      seeds: {
+        credentialSeed: seedsRaw.credentialSeed,
+        nullifierSeed: seedsRaw.nullifierSeed,
+      },
+    }
+  } catch {
+    // Typically an OperationError if decryption fails due to bad password
+    return null
+  }
+}
+
 export class CredentialVault {
   private memoryKey: CryptoKey | null = null
   private seeds: SeedPair | null = null
@@ -219,6 +344,17 @@ export class CredentialVault {
   }
 
   async setup(password: string, seeds: SeedPair): Promise<void> {
+    const enc = new TextEncoder()
+    const pt = enc.encode(JSON.stringify(seeds))
+    const projectedCiphertextBytes = pt.byteLength + 16 // AES-GCM 128-bit auth tag
+    if (projectedCiphertextBytes > MAX_VAULT_CIPHERTEXT_BYTES) {
+      throw new VaultEnvelopeSizeError(
+        `Vault ciphertext exceeds maximum size of ${MAX_VAULT_CIPHERTEXT_BYTES} bytes (got ${projectedCiphertextBytes} bytes)`,
+        projectedCiphertextBytes,
+        MAX_VAULT_CIPHERTEXT_BYTES
+      )
+    }
+
     let key: CryptoKey
     let envelope: VaultEnvelope
     try {
@@ -226,8 +362,6 @@ export class CredentialVault {
       key = await deriveKey(password, salt as unknown as ArrayBuffer)
 
       const iv = crypto.getRandomValues(new Uint8Array(AES_IV_BYTES))
-      const enc = new TextEncoder()
-      const pt = enc.encode(JSON.stringify(seeds))
 
       const ct = await crypto.subtle.encrypt(
         {
@@ -248,17 +382,65 @@ export class CredentialVault {
       throw new VaultStorageError('VAULT_ENCRYPTION_FAILED', 'setup', { cause: err })
     }
 
+    const serialized = JSON.stringify(envelope)
+    parseVaultEnvelope(serialized)
+
     try {
-      window.localStorage.setItem(VAULT_STORAGE_KEY, JSON.stringify(envelope))
+      window.localStorage.setItem(VAULT_STORAGE_KEY, serialized)
     } catch (err) {
       throw new VaultStorageError(classifyErrorCode(err, 'VAULT_STORAGE_WRITE_FAILED'), 'setup', {
         cause: err,
       })
     }
-
     this.memoryKey = key
     this.seeds = { credentialSeed: seeds.credentialSeed, nullifierSeed: seeds.nullifierSeed }
     this.resetTimeout()
+  }
+
+  /**
+   * Exports the currently stored encrypted vault envelope as a canonical JSON string,
+   * or `null` if no vault is stored.
+   */
+  exportEnvelope(): string | null {
+    let stored: string | null
+    try {
+      stored = window.localStorage.getItem(VAULT_STORAGE_KEY)
+    } catch (err) {
+      throw new VaultStorageError(classifyErrorCode(err, 'VAULT_STORAGE_READ_FAILED'), 'exportEnvelope', {
+        cause: err,
+      })
+    }
+    if (!stored) return null
+    const envelope = parseVaultEnvelope(stored)
+    return JSON.stringify(envelope)
+  }
+
+  /**
+   * Imports a serialized encrypted vault envelope after enforcing size and format bounds
+   * before ciphertext decoding or PBKDF2 key derivation.
+   *
+   * On any validation, size, or decryption failure, the existing encrypted vault in
+   * storage and the current in-memory vault state are preserved unchanged.
+   */
+  async importEnvelope(serializedEnvelope: string, password: string): Promise<boolean> {
+    const envelope = parseVaultEnvelope(serializedEnvelope)
+    const canonical = JSON.stringify(envelope)
+    const decrypted = await decryptEnvelope(envelope, password)
+    if (!decrypted) {
+      return false
+    }
+
+    try {
+      window.localStorage.setItem(VAULT_STORAGE_KEY, canonical)
+    } catch (err) {
+      throw new VaultStorageError(classifyErrorCode(err, 'VAULT_STORAGE_WRITE_FAILED'), 'importEnvelope', {
+        cause: err,
+      })
+    }
+    this.memoryKey = decrypted.key
+    this.seeds = decrypted.seeds
+    this.resetTimeout()
+    return true
   }
 
   async unlock(password: string): Promise<boolean> {
@@ -274,6 +456,9 @@ export class CredentialVault {
       throw new VaultStorageError('VAULT_EMPTY', 'unlock', { message: 'Vault is empty' })
     }
 
+    // Size bound before JSON parsing, hex decoding or PBKDF2.
+    assertVaultEnvelopeSize(stored, MAX_VAULT_ENVELOPE_BYTES)
+
     let parsed: unknown
     try {
       parsed = JSON.parse(stored)
@@ -285,36 +470,13 @@ export class CredentialVault {
     }
 
     const envelope = validateVaultEnvelope(parsed)
+    const decrypted = await decryptEnvelope(envelope, password)
+    if (!decrypted) return false
 
-    const salt = hexToBuf(envelope.salt)
-    const iv = hexToBuf(envelope.iv)
-    const ct = hexToBuf(envelope.ct)
-
-    try {
-      const key = await deriveKey(password, salt as unknown as ArrayBuffer)
-      const pt = await crypto.subtle.decrypt(
-        {
-          name: 'AES-GCM',
-          iv: iv as unknown as ArrayBuffer,
-        },
-        key,
-        ct as unknown as ArrayBuffer
-      )
-
-      const dec = new TextDecoder()
-      const seedsRaw = JSON.parse(dec.decode(pt))
-      
-      this.memoryKey = key
-      this.seeds = {
-        credentialSeed: seedsRaw.credentialSeed,
-        nullifierSeed: seedsRaw.nullifierSeed,
-      }
-      this.resetTimeout()
-      return true
-    } catch {
-      // Typically an OperationError if decryption fails due to bad password
-      return false
-    }
+    this.memoryKey = decrypted.key
+    this.seeds = decrypted.seeds
+    this.resetTimeout()
+    return true
   }
 
   lock(): void {
