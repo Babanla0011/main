@@ -17,6 +17,10 @@ import {
   BATCH_REPORT_VERSION,
   compareBatchManifests,
   deriveStatementIdentity,
+  EXPORT_PRIVACY_PROFILES,
+  OWNER_ONLY_EXPORT_FIELDS,
+  PUBLIC_EXPORT_FIELDS,
+  assertValidExportPrivacyProfile,
   exportBatchCSV,
   exportBatchCheckpoint,
   exportBatchComparisonJSON,
@@ -29,6 +33,7 @@ import {
   type BatchArchiveManifest,
   type BatchResultManifest,
   type CleanBatchReportItem,
+  type ExportPrivacyProfile,
 } from './batchExport'
 
 function makeItem(overrides: Partial<BatchItemResult> & { id: string; fileName: string }): BatchItemResult {
@@ -106,6 +111,7 @@ describe('batchExport', () => {
       manifest: null,
       durationMs: 120,
       failureReason: null,
+      issuerNote: 'PRIVATE-ISSUER-NOTE-WHISTLEBLOWER-77',
     },
     {
       id: 'item-2',
@@ -121,10 +127,11 @@ describe('batchExport', () => {
       message: 'File exceeds size limit',
       events: [],
       chainProof: null,
-      duplicateOf: null,
+      duplicateOf: 'evidence1.mp4',
       manifest: null,
       durationMs: 5,
-      failureReason: 'Per-file limit exceeded',
+      failureReason: 'Total batch memory limit exceeded by queueing large.mp4.',
+      issuerNote: 'INTERNAL-REVIEW-ONLY',
     },
   ]
 
@@ -141,6 +148,7 @@ describe('batchExport', () => {
     const jsonStr = exportBatchJSON(mockItems)
     const parsed = JSON.parse(jsonStr) as Record<string, unknown>
     expect(parsed.protocol).toBe('harpocrates-batch-report')
+    expect(parsed.privacyProfile).toBe('owner-only')
     expect(parsed.totalCount).toBe(2)
     expect(jsonStr).not.toContain('media bytes')
   })
@@ -150,6 +158,7 @@ describe('batchExport', () => {
     expect(csvStr).toContain('File Name,Size (Bytes),Status,Video Hash')
     expect(csvStr).toContain('evidence1.mp4,1024,confirmed')
     expect(csvStr).toContain('large.mp4,200000000,oversized')
+    expect(csvStr).toContain('PRIVATE-ISSUER-NOTE-WHISTLEBLOWER-77')
   })
 
   it('exportReceiptCollection exports valid manifest collections', () => {
@@ -683,5 +692,111 @@ describe('batchExport', () => {
         ),
       ).toThrow(BatchCheckpointError)
     })
+  })
+
+  it('documents distinct public and owner-only field sets', () => {
+    expect(EXPORT_PRIVACY_PROFILES.public.fields).toEqual(PUBLIC_EXPORT_FIELDS)
+    expect(EXPORT_PRIVACY_PROFILES['owner-only'].fields).toEqual(OWNER_ONLY_EXPORT_FIELDS)
+    expect(PUBLIC_EXPORT_FIELDS).not.toContain('fileName')
+    expect(PUBLIC_EXPORT_FIELDS).not.toContain('issuerNote')
+    expect(PUBLIC_EXPORT_FIELDS).not.toContain('duplicateOf')
+    expect(OWNER_ONLY_EXPORT_FIELDS).toContain('fileName')
+    expect(OWNER_ONLY_EXPORT_FIELDS).toContain('issuerNote')
+  })
+
+  it('public JSON export omits raw filenames, duplicate references, diagnostics, and private issuer notes', () => {
+    const jsonStr = exportBatchJSON(mockItems, 'public')
+    const parsed = JSON.parse(jsonStr) as {
+      privacyProfile: string
+      results: Record<string, unknown>[]
+    }
+
+    expect(parsed.privacyProfile).toBe('public')
+    expect(parsed.results).toHaveLength(2)
+    expect(Object.keys(parsed.results[0]).sort()).toEqual([...PUBLIC_EXPORT_FIELDS].sort())
+    expect(jsonStr).not.toContain('evidence1.mp4')
+    expect(jsonStr).not.toContain('large.mp4')
+    expect(jsonStr).not.toContain('PRIVATE-ISSUER-NOTE-WHISTLEBLOWER-77')
+    expect(jsonStr).not.toContain('INTERNAL-REVIEW-ONLY')
+    expect(jsonStr).not.toContain('Total batch memory limit exceeded')
+  })
+
+  it('public CSV export omits raw filenames and private issuer notes', () => {
+    const csvStr = exportBatchCSV(mockItems, 'public')
+    const [headerLine] = csvStr.split('\n')
+
+    expect(headerLine).toBe(
+      'Status,Video Hash,Metadata Hash,Source Hash,Tier,Chain Status,Size (Bytes),Duration (ms),Result Category,Input Index',
+    )
+    expect(csvStr).not.toContain('evidence1.mp4')
+    expect(csvStr).not.toContain('large.mp4')
+    expect(csvStr).not.toContain('PRIVATE-ISSUER-NOTE-WHISTLEBLOWER-77')
+    expect(csvStr).not.toContain('INTERNAL-REVIEW-ONLY')
+  })
+
+  it('fails closed when given an unsupported privacy profile', () => {
+    const invalidProfile = 'unrestricted' as unknown as ExportPrivacyProfile
+    expect(() => assertValidExportPrivacyProfile(invalidProfile)).toThrow(
+      /Unsupported export privacy profile/,
+    )
+    expect(() => sanitizeBatchResults(mockItems, { profile: invalidProfile })).toThrow(
+      /Unsupported export privacy profile/,
+    )
+    // A bare profile string is not silently treated as default owner-only options.
+    expect(() =>
+      sanitizeBatchResults(mockItems, 'public' as unknown as { profile: 'public' }),
+    ).toThrow(TypeError)
+    expect(() => exportBatchJSON(mockItems, invalidProfile)).toThrow(
+      /Unsupported export privacy profile/,
+    )
+    expect(() => exportBatchCSV(mockItems, invalidProfile)).toThrow(
+      /Unsupported export privacy profile/,
+    )
+  })
+
+  it('public exports omit filename-bearing identity and archive fields but keep inputIndex order', () => {
+    const items = [
+      makeItem({ id: 'secret-witness-b.mp4', fileName: 'secret-witness-b.mp4', inputIndex: 1 }),
+      makeItem({
+        id: 'secret-witness-a.mp4',
+        fileName: 'secret-witness-a.mp4',
+        inputIndex: 0,
+        videoHash: '2222222233334444555566667777888811112222333344445555666677778888',
+        metadataHash: 'bbbb222233334444555566667777888811112222333344445555666677778888',
+      }),
+    ]
+    const sanitized = sanitizeBatchResults(items, { profile: 'public', maxLength: 32 })
+    expect(sanitized.map((r) => r.inputIndex)).toEqual([0, 1])
+    for (const row of sanitized) {
+      for (const key of ['id', 'sourceItemId', 'fileName', 'archiveFileName']) {
+        expect(row).not.toHaveProperty(key)
+      }
+    }
+    expect(() => sanitizeBatchResults(items, { profile: 'public', maxLength: 0 })).toThrow(RangeError)
+
+    const json = exportBatchJSON(items, 'public')
+    const csv = exportBatchCSV(items, 'public')
+    for (const out of [json, csv]) {
+      expect(out).not.toContain('secret-witness')
+    }
+    expect((JSON.parse(json) as BatchResultManifest).counts).toEqual({
+      verified: 2,
+      skipped: 0,
+      cancelled: 0,
+      failed: 0,
+      'in-progress': 0,
+    })
+    expect(csv.split('\n')[1].endsWith(',verified,0')).toBe(true)
+    // Public reports are not re-importable as owner manifests: they fail closed.
+    expect(() => parseBatchResultManifest(json)).toThrow(/missing fileName/)
+  })
+
+  it('public exports still enforce conflict validation', () => {
+    const conflicting: BatchItemResult[] = [
+      mockItems[0],
+      { ...mockItems[0], id: 'item-conflict', fileName: 'tampered.mp4', status: 'revoked', chainStatus: 'Revoked' },
+    ]
+    expect(() => exportBatchJSON(conflicting, 'public')).toThrow(BatchExportConflictError)
+    expect(() => exportBatchCSV(conflicting, 'public')).toThrow(BatchExportConflictError)
   })
 })

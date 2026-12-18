@@ -146,3 +146,27 @@ fail-closed resumable checkpoints (`harpocrates-batch-checkpoint` v1):
   `failed`, or `in-progress`), surfaced in `BatchSummary` (`verified`,
   `skipped`, `cancelled`, `failed`), `CleanBatchReportItem.resultCategory`,
   `exportBatchJSON` (`counts`), and `exportBatchCSV` (`Result Category`).
+
+## Batch Verification Export Privacy Profiles
+
+Batch verification exports (`src/batchExport.ts`) support two privacy profiles
+selectable in the Batch Verification Workspace UI (defaulting to `public`):
+
+- `public`: Shareable verification outcomes and cryptographic commitments only
+  (`inputIndex`, `resultCategory`, `status`, `videoHash`, `metadataHash`,
+  `sourceHash`, `tier`, `chainStatus`, `fileSizeBytes`, `durationMs`). Excludes
+  raw filenames, filename-derived `archiveFileName`, caller-supplied `id` /
+  `sourceItemId`, duplicate filename references, diagnostic messages, failure
+  reasons, and private issuer notes. Public reports cannot be re-imported with
+  `parseBatchResultManifest`.
+- `owner-only` (the `exportBatchJSON` / `exportBatchCSV` /
+  `sanitizeBatchResults` library default): Full local audit export adding `id`,
+  `sourceItemId`, `fileName`, `archiveFileName`, `message`, `duplicateOf`,
+  `failureReason`, and `issuerNote` for owner-controlled storage. Archive
+  manifests (`exportBatchArchiveManifest`) are always owner-only.
+
+`sanitizeBatchResults(results, { profile, ...archiveFilenameOptions })` takes
+the profile inside its options object; `exportBatchJSON(results, profile)` and
+`exportBatchCSV(results, profile)` take it as a second argument.
+
+Unsupported profile identifiers fail closed with an error.
