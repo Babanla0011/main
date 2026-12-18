@@ -8,6 +8,7 @@ import {
 import { PROOF_WORKER_MEMORY_LIMITS } from '../proofWorkerMemory'
 import { ProofWorkerLogger } from './proof-worker-logger'
 import type { ProofWorkerResponse } from './proof.worker.types'
+import { PROOF_WORKER_PROTOCOL_VERSION } from './proof.worker.types'
 
 /**
  * `ProofWorkerManager` does not spawn a real worker yet: `init` only flips
@@ -829,5 +830,315 @@ describe('per-operation proof memory accounting', () => {
       manager.verifyProof(oversizedWitness, PROOF, CONTRACT, 50),
     ).rejects.toThrow('proof_worker_memory_exceeded')
     expect(internals(manager).messageHandlers.size).toBe(0)
+  })
+})
+
+
+describe('single ownership protocol and operation generations', () => {
+  it('enforces single ownership and advances generation monotonically', async () => {
+    const manager = createManager()
+    await manager.init()
+
+    const first = manager.acquireOwnership('op-1')
+    expect(first).toEqual({ generation: 1, operationId: 'op-1' })
+    expect(manager.getActiveOwner()).toEqual(first)
+    expect(manager.getGeneration()).toBe(1)
+
+    expect(() => manager.acquireOwnership('op-2')).toThrow('Worker ownership already held by an active operation')
+
+    // Mismatched token cannot release ownership
+    expect(manager.releaseOwnership({ generation: 99, operationId: 'op-1' })).toBe(false)
+    expect(manager.releaseOwnership({ generation: 1, operationId: 'op-other' })).toBe(false)
+    expect(manager.getActiveOwner()).toEqual(first)
+
+    // Matching token releases ownership and allows the next owner
+    expect(manager.releaseOwnership(first)).toBe(true)
+    expect(manager.getActiveOwner()).toBeNull()
+
+    const second = manager.acquireOwnership('op-2')
+    expect(second).toEqual({ generation: 2, operationId: 'op-2' })
+    expect(manager.getGeneration()).toBe(2)
+  })
+
+  it('tracks operation generations across worker replacement and restart', async () => {
+    const manager = createManager()
+    await manager.init()
+
+    const worker1 = new FakeWorker()
+    const worker2 = new FakeWorker()
+    const worker3 = new FakeWorker()
+
+    internals(manager).worker = worker1 as unknown as Worker
+    const owner1 = manager.acquireOwnership('op-gen-1')
+    expect(owner1.generation).toBe(1)
+
+    const genAfterReplace = manager.replaceWorker(worker2 as unknown as Worker)
+    expect(worker1.terminated).toBe(true)
+    expect(worker2.terminated).toBe(false)
+    expect(manager.getActiveOwner()).toBeNull()
+    expect(genAfterReplace).toBe(2)
+    expect(manager.getGeneration()).toBe(2)
+
+    const owner2 = manager.acquireOwnership('op-gen-2')
+    expect(owner2.generation).toBe(3)
+
+    const genAfterRestart = manager.restartWorker(worker3 as unknown as Worker)
+    expect(worker2.terminated).toBe(true)
+    expect(worker3.terminated).toBe(false)
+    expect(manager.getActiveOwner()).toBeNull()
+    expect(genAfterRestart).toBe(4)
+  })
+
+  it('accepts progress and proof messages for the active owner generation', async () => {
+    vi.useFakeTimers()
+    const manager = createManager()
+    await manager.init()
+
+    const progressEvents: ProofWorkerResponse[] = []
+    const pending = manager.verifyProof(EVIDENCE, PROOF, CONTRACT, 1000, (event) => {
+      progressEvents.push(event)
+    })
+    const [messageId] = [...internals(manager).messageHandlers.keys()]
+    const gen = manager.getGeneration()
+
+    const progressResult = manager.dispatchWorkerMessage({
+      protocolVersion: PROOF_WORKER_PROTOCOL_VERSION,
+      type: 'progress',
+      id: messageId,
+      generation: gen,
+      data: { stage: 'generating_proof', percent: 50 },
+    })
+    expect(progressResult).toEqual({ accepted: true, generation: gen, operationId: messageId })
+    expect(progressEvents).toHaveLength(1)
+    expect(progressEvents[0].data?.stage).toBe('generating_proof')
+
+    const proofResponse: ProofWorkerResponse = {
+      protocolVersion: PROOF_WORKER_PROTOCOL_VERSION,
+      type: 'success',
+      id: messageId,
+      generation: gen,
+      data: { valid: true },
+    }
+    const proofResult = manager.dispatchWorkerMessage(proofResponse)
+    expect(proofResult).toEqual({ accepted: true, generation: gen, operationId: messageId })
+    await expect(pending).resolves.toEqual(proofResponse)
+  })
+
+  it('rejects stale progress and proof messages after cancellation', async () => {
+    vi.useFakeTimers()
+    const manager = createManager()
+    await manager.init()
+
+    const progressEvents: ProofWorkerResponse[] = []
+    const pending = manager.verifyProof(EVIDENCE, PROOF, CONTRACT, 500, (event) => {
+      progressEvents.push(event)
+    })
+    const [messageId] = [...internals(manager).messageHandlers.keys()]
+    const staleGen = manager.getGeneration()
+
+    await manager.cancelProof()
+    expect(manager.getGeneration()).toBeGreaterThan(staleGen)
+
+    const staleProgress = manager.dispatchWorkerMessage({
+      protocolVersion: PROOF_WORKER_PROTOCOL_VERSION,
+      type: 'progress',
+      id: messageId,
+      generation: staleGen,
+      data: { stage: 'executing_main', percent: 75 },
+    })
+    expect(staleProgress).toEqual({
+      accepted: false,
+      reason: 'cancelled',
+      expectedGeneration: manager.getGeneration(),
+      receivedGeneration: staleGen,
+    })
+
+    const staleProof = manager.dispatchWorkerMessage({
+      protocolVersion: PROOF_WORKER_PROTOCOL_VERSION,
+      type: 'success',
+      id: messageId,
+      generation: staleGen,
+      data: { valid: true },
+    })
+    expect(staleProof).toEqual({
+      accepted: false,
+      reason: 'cancelled',
+      expectedGeneration: manager.getGeneration(),
+      receivedGeneration: staleGen,
+    })
+    expect(progressEvents).toHaveLength(0)
+
+    const assertion = expect(pending).rejects.toThrow('Verification timed out')
+    await vi.advanceTimersByTimeAsync(500)
+    await assertion
+  })
+
+  it('rejects stale progress and proof messages after worker restart', async () => {
+    const manager = createManager()
+    await manager.init()
+
+    const worker1 = new FakeWorker()
+    const worker2 = new FakeWorker()
+    internals(manager).worker = worker1 as unknown as Worker
+
+    const oldOwner = manager.acquireOwnership('op-before-restart')
+    manager.restartWorker(worker2 as unknown as Worker)
+    const newOwner = manager.acquireOwnership('op-after-restart')
+
+    // Stale progress from the replaced worker's generation is rejected
+    const staleProgress = manager.dispatchWorkerMessage({
+      protocolVersion: PROOF_WORKER_PROTOCOL_VERSION,
+      type: 'progress',
+      id: oldOwner.operationId,
+      generation: oldOwner.generation,
+      data: { stage: 'loading_circuits', percent: 20 },
+    })
+    expect(staleProgress).toEqual({
+      accepted: false,
+      reason: 'cancelled',
+      expectedGeneration: newOwner.generation,
+      receivedGeneration: oldOwner.generation,
+    })
+
+    // Stale proof result from the replaced worker's generation is rejected
+    const staleProof = manager.dispatchWorkerMessage({
+      protocolVersion: PROOF_WORKER_PROTOCOL_VERSION,
+      type: 'success',
+      id: oldOwner.operationId,
+      generation: oldOwner.generation,
+      data: { valid: true },
+    })
+    expect(staleProof).toEqual({
+      accepted: false,
+      reason: 'cancelled',
+      expectedGeneration: newOwner.generation,
+      receivedGeneration: oldOwner.generation,
+    })
+
+    // Active owner's generation is accepted
+    const activeProgress = manager.dispatchWorkerMessage({
+      protocolVersion: PROOF_WORKER_PROTOCOL_VERSION,
+      type: 'progress',
+      id: newOwner.operationId,
+      generation: newOwner.generation,
+      data: { stage: 'generating_proof', percent: 60 },
+    })
+    expect(activeProgress).toEqual({
+      accepted: true,
+      generation: newOwner.generation,
+      operationId: newOwner.operationId,
+    })
+  })
+
+  it('fails closed for uninitialized manager, missing generation, or unowned operation', async () => {
+    const manager = createManager()
+
+    expect(
+      manager.dispatchWorkerMessage({
+      protocolVersion: PROOF_WORKER_PROTOCOL_VERSION, type: 'progress', id: 'op-1', generation: 1 }),
+    ).toEqual({
+      accepted: false,
+      reason: 'not_initialized',
+      expectedGeneration: 0,
+      receivedGeneration: 1,
+    })
+
+    await manager.init()
+    const owner = manager.acquireOwnership('op-owned')
+
+    expect(
+      manager.dispatchWorkerMessage({
+      protocolVersion: PROOF_WORKER_PROTOCOL_VERSION, type: 'progress', id: 'op-owned' }),
+    ).toEqual({
+      accepted: false,
+      reason: 'stale_generation',
+      expectedGeneration: owner.generation,
+      receivedGeneration: undefined,
+    })
+
+    expect(
+      manager.dispatchWorkerMessage({
+      protocolVersion: PROOF_WORKER_PROTOCOL_VERSION,
+        type: 'success',
+        id: 'op-wrong',
+        generation: owner.generation,
+        data: { valid: true },
+      }),
+    ).toEqual({
+      accepted: false,
+      reason: 'unowned_operation',
+      expectedGeneration: owner.generation,
+      receivedGeneration: owner.generation,
+    })
+  })
+
+  it('ignores a late result after timeout without accepting its buffers', async () => {
+    vi.useFakeTimers()
+    const manager = createManager()
+    await manager.init()
+
+    const pending = manager.verifyProof(EVIDENCE, PROOF, CONTRACT, 100)
+    const [messageId] = [...internals(manager).messageHandlers.keys()]
+    const assertion = expect(pending).rejects.toThrow('Verification timed out')
+    await vi.advanceTimersByTimeAsync(100)
+    await assertion
+
+    const acceptBuffers = vi.fn(() => [new ArrayBuffer(8)])
+    const late = manager.dispatchWorkerMessage(
+      { protocolVersion: PROOF_WORKER_PROTOCOL_VERSION, type: 'success', id: messageId, data: { valid: true } },
+      acceptBuffers,
+    )
+    expect(late).toMatchObject({ accepted: false, reason: 'unowned_operation' })
+    expect(acceptBuffers).not.toHaveBeenCalled()
+  })
+
+  it('never settles another job with a foreign or stale message', async () => {
+    vi.useFakeTimers()
+    const manager = createManager()
+    await manager.init()
+
+    const pending = manager.verifyProof(EVIDENCE, PROOF, CONTRACT, 100)
+    const [messageId] = [...internals(manager).messageHandlers.keys()]
+    let settled = false
+    pending.then(() => (settled = true), () => (settled = true))
+
+    expect(
+      manager.dispatchWorkerMessage({ protocolVersion: PROOF_WORKER_PROTOCOL_VERSION, type: 'success', id: 'foreign' }),
+    ).toMatchObject({ accepted: false, reason: 'unowned_operation' })
+    expect(
+      manager.dispatchWorkerMessage({
+        protocolVersion: PROOF_WORKER_PROTOCOL_VERSION,
+        type: 'error',
+        id: messageId,
+        generation: manager.getGeneration() + 7,
+      }),
+    ).toMatchObject({ accepted: false, reason: 'stale_generation' })
+    // A protocol mismatch from a foreign id must not reject the pending job either.
+    manager.handleWorkerMessage({ protocolVersion: 999, type: 'success', id: 'foreign' })
+
+    await Promise.resolve()
+    expect(settled).toBe(false)
+    expect(internals(manager).messageHandlers.has(messageId)).toBe(true)
+
+    const assertion = expect(pending).rejects.toThrow('Verification timed out')
+    await vi.advanceTimersByTimeAsync(100)
+    await assertion
+  })
+
+  it('ignores messages from a terminated worker after destroy', async () => {
+    const manager = createManager()
+    await manager.init()
+    internals(manager).worker = new FakeWorker() as unknown as Worker
+    const owner = manager.acquireOwnership('op-before-destroy')
+    manager.destroy()
+
+    expect(
+      manager.dispatchWorkerMessage({
+        protocolVersion: PROOF_WORKER_PROTOCOL_VERSION,
+        type: 'success',
+        id: owner.operationId,
+        generation: owner.generation,
+      }),
+    ).toMatchObject({ accepted: false })
   })
 })

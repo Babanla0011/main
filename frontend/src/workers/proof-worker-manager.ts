@@ -5,6 +5,8 @@ import {
   type ProofWorkerResourceAdmissionDecision,
   type ProofWorkerResourceAdmissionInput,
   type ProofWorkerResponse,
+  type WorkerMessageDispatchResult,
+  type WorkerOwnershipToken,
   type WorkerProtocolVersionCheckResult,
   type WorkerStatus,
 } from './proof.worker.types';
@@ -441,6 +443,19 @@ export function createProtocolMismatchResponse(
   };
 }
 
+/**
+ * Coordinates browser proof worker lifecycle, CSP validation, and single-owner
+ * operation generation tracking.
+ *
+ * Single ownership protocol:
+ * - At most one active operation may hold ownership via `acquireOwnership()`.
+ * - Each ownership acquisition, cancellation, or worker replacement/restart
+ *   advances the monotonic `generation` counter.
+ * - Incoming `progress` and proof (`success`/`error`) messages are dispatched
+ *   through `handleWorkerMessage()` / `dispatchWorkerMessage()`, which check the
+ *   protocol version and then fail closed on any message belonging to a
+ *   cancelled, replaced, or unowned generation.
+ */
 export class ProofWorkerManager {
   // Preserve the currently active proof result to avoid losing state on unexpected messages
 
@@ -448,6 +463,11 @@ export class ProofWorkerManager {
   private cspConfig: ReturnType<typeof validateCSPPolicy>;
   private messageHandlers: Map<string, (response: ProofWorkerResponse) => void> = new Map();
   private operationMemory: Map<string, ProofOperationMemoryAccountant> = new Map();
+  private progressHandlers: Map<string, (response: ProofWorkerResponse) => void> = new Map();
+  private operationGenerations: Map<string, number> = new Map();
+  private cancelledGenerations: Set<number> = new Set();
+  private generation = 0;
+  private activeOwner: WorkerOwnershipToken | null = null;
   private isInitialized = false;
   private bufferLedger = new ProofBufferLedger();
   private readonly protocolVersion = PROOF_WORKER_PROTOCOL_VERSION;
@@ -497,11 +517,147 @@ export class ProofWorkerManager {
     }
   }
 
+  /** Returns the current monotonic operation generation. */
+  getGeneration(): number {
+    return this.generation;
+  }
+
+  /** Returns a copy of the currently active ownership token, or null if idle. */
+  getActiveOwner(): WorkerOwnershipToken | null {
+    return this.activeOwner ? { ...this.activeOwner } : null;
+  }
+
+  /**
+   * Acquires exclusive single-owner control of the worker for a proving or
+   * verification operation. Advances the operation generation so messages from
+   * any prior worker or operation cannot collide with the new owner.
+   */
+  acquireOwnership(operationId?: string): WorkerOwnershipToken {
+    if (!this.isInitialized) {
+      throw new Error('Worker manager not initialized');
+    }
+
+    if (this.activeOwner !== null) {
+      throw new Error('Worker ownership already held by an active operation');
+    }
+
+    const id = operationId ?? `op_${Date.now()}_${Math.random().toString(36).slice(2, 11)}`;
+    this.generation += 1;
+    this.activeOwner = { generation: this.generation, operationId: id };
+    this.operationGenerations.set(id, this.generation);
+    return { ...this.activeOwner };
+  }
+
+  /**
+   * Releases ownership if and only if the supplied token matches the active
+   * owner's generation and operationId.
+   */
+  releaseOwnership(token: WorkerOwnershipToken): boolean {
+    if (
+      this.activeOwner === null ||
+      this.activeOwner.generation !== token.generation ||
+      this.activeOwner.operationId !== token.operationId
+    ) {
+      return false;
+    }
+    this.activeOwner = null;
+    return true;
+  }
+
+  /**
+   * Replaces the underlying worker instance, invalidating any active owner and
+   * advancing the operation generation so stale messages from the replaced
+   * worker are rejected.
+   */
+  replaceWorker(nextWorker: Worker | null = null): number {
+    if (this.worker) {
+      this.worker.terminate();
+      this.worker = null;
+    }
+
+    if (this.activeOwner !== null) {
+      this.cancelledGenerations.add(this.activeOwner.generation);
+      this.activeOwner = null;
+    } else if (this.generation > 0) {
+      this.cancelledGenerations.add(this.generation);
+    }
+
+    this.generation += 1;
+    this.worker = nextWorker;
+    logger.info('Worker replaced', { generation: this.generation });
+    return this.generation;
+  }
+
+  /**
+   * Restarts the worker by replacing it and advancing the operation generation.
+   */
+  restartWorker(nextWorker: Worker | null = null): number {
+    return this.replaceWorker(nextWorker);
+  }
+
+  /**
+   * Single ownership check shared by every incoming worker message. Returns a
+   * verdict only (no side effects): a message is accepted iff it belongs to the
+   * operation that currently owns the worker in the current generation. Messages
+   * from cancelled, timed-out, replaced/terminated, or foreign operations fail closed.
+   */
+  private checkMessageOwnership(
+    id: string | undefined,
+    receivedGeneration: number | undefined,
+  ): WorkerMessageDispatchResult {
+    const reject = (
+      reason: 'stale_generation' | 'cancelled' | 'unowned_operation' | 'not_initialized',
+      expectedGeneration: number,
+    ): WorkerMessageDispatchResult => ({ accepted: false, reason, expectedGeneration, receivedGeneration });
+
+    if (!this.isInitialized) return reject('not_initialized', this.generation);
+
+    if (receivedGeneration !== undefined && this.cancelledGenerations.has(receivedGeneration)) {
+      return reject('cancelled', this.generation);
+    }
+
+    if (this.activeOwner !== null) {
+      if (receivedGeneration === undefined || receivedGeneration !== this.activeOwner.generation) {
+        return reject('stale_generation', this.activeOwner.generation);
+      }
+      if (!id || id !== this.activeOwner.operationId) {
+        return reject('unowned_operation', this.activeOwner.generation);
+      }
+      return { accepted: true, generation: this.generation, operationId: id };
+    }
+
+    if (receivedGeneration !== undefined && receivedGeneration !== this.generation) {
+      return reject('stale_generation', this.generation);
+    }
+    // Unknown ids (never issued, or already settled/timed out) are never dispatched.
+    const recordedGeneration = id ? this.operationGenerations.get(id) : undefined;
+    if (id === undefined || recordedGeneration === undefined) {
+      return reject('unowned_operation', this.generation);
+    }
+    if (this.cancelledGenerations.has(recordedGeneration)) {
+      return reject('cancelled', this.generation);
+    }
+    if (recordedGeneration !== this.generation) {
+      return reject('stale_generation', this.generation);
+    }
+    return { accepted: true, generation: this.generation, operationId: id };
+  }
+
+  /** Clears ownership bookkeeping once an owned operation reaches a terminal message. */
+  private finishOwnedOperation(operationId: string): void {
+    this.progressHandlers.delete(operationId);
+    this.operationGenerations.delete(operationId);
+    if (this.activeOwner && this.activeOwner.operationId === operationId) {
+      this.activeOwner = null;
+    }
+  }
+
   async verifyProof(
     evidence: string,
     proof: string,
     contract: string,
-    timeout?: number
+    timeout?: number,
+    onProgress?: (response: ProofWorkerResponse) => void
   ): Promise<ProofWorkerResponse> {
     if (!this.isInitialized) {
       throw new Error('Worker manager not initialized');
@@ -513,11 +669,19 @@ export class ProofWorkerManager {
     accountant.allocate('proof', byteLengthOfProofWorkerValue(proof));
     accountant.allocate('publicInput', byteLengthOfProofWorkerValue(contract));
     this.trackOperationMemory(messageId, accountant);
+    const operationGeneration = this.generation;
+    this.operationGenerations.set(messageId, operationGeneration);
+
+    if (onProgress) {
+      this.progressHandlers.set(messageId, onProgress);
+    }
 
     return new Promise((resolve, reject) => {
       const timeoutId = setTimeout(() => {
         this.messageHandlers.delete(messageId);
         accountant.releaseAll('timed_out');
+        this.progressHandlers.delete(messageId);
+        this.operationGenerations.delete(messageId);
         reject(new Error('Verification timed out'));
       }, timeout || this.cspConfig.maxExecutionTimeMs);
 
@@ -525,6 +689,8 @@ export class ProofWorkerManager {
         clearTimeout(timeoutId);
         this.messageHandlers.delete(messageId);
         accountant.releaseAll(response.type === 'error' ? 'failed' : 'completed');
+        this.progressHandlers.delete(messageId);
+        this.operationGenerations.delete(messageId);
         resolve(response);
       });
 
@@ -538,6 +704,7 @@ export class ProofWorkerManager {
           timeout,
         },
         id: messageId,
+        generation: operationGeneration,
       };
 
       logger.info('Sending verify message', { id: messageId });
@@ -562,10 +729,20 @@ export class ProofWorkerManager {
 
     const messageId = `cancel_${Date.now()}`;
 
+    if (this.activeOwner !== null) {
+      this.cancelledGenerations.add(this.activeOwner.generation);
+      this.activeOwner = null;
+      this.generation += 1;
+    } else if (this.operationGenerations.size > 0 || this.generation > 0) {
+      this.cancelledGenerations.add(this.generation);
+      this.generation += 1;
+    }
+
     const message: ProofWorkerMessage = {
       protocolVersion: this.protocolVersion,
       type: 'cancel',
       id: messageId,
+      generation: this.generation,
     };
 
     logger.info('Sending cancel message', { id: messageId });
@@ -577,20 +754,27 @@ export class ProofWorkerManager {
   }
 
   /**
-   * Validate an incoming worker message's protocol version before accepting any
-   * transferred buffers or parsing payload fields. Returns a clear reload-required
-   * error response on mismatch and settles any matching pending request.
+   * Single entry point for incoming worker messages:
+   * 1. validate the protocol version before touching transferred buffers or payload fields;
+   * 2. apply the single ownership check (`checkMessageOwnership`);
+   * 3. only for the owning operation: accept buffers, account memory, and settle it.
+   * A stale or foreign message is ignored and never resolves or rejects another job.
    */
-  handleWorkerMessage(
+  private routeWorkerMessage(
     rawMessage: unknown,
     acceptBuffers?: () => readonly ArrayBuffer[]
-  ): ProofWorkerResponse {
+  ): { response: ProofWorkerResponse; dispatch: WorkerMessageDispatchResult } {
     const candidate = isRecord(rawMessage) ? rawMessage : null;
     const id = candidate && typeof candidate.id === 'string' ? candidate.id : undefined;
+    const rawGeneration = candidate ? candidate.generation : undefined;
+    // A present but non-numeric generation can never match: fail closed.
+    const receivedGeneration =
+      rawGeneration === undefined ? undefined : typeof rawGeneration === 'number' ? rawGeneration : Number.NaN;
     const check = validateWorkerProtocolVersion(
       candidate ? candidate.protocolVersion : undefined,
       this.protocolVersion
     );
+    const ownership = this.checkMessageOwnership(id, receivedGeneration);
 
     if (!check.compatible) {
       logger.warn('Rejected incompatible worker protocol version', {
@@ -599,17 +783,36 @@ export class ProofWorkerManager {
         reloadRequired: true,
       });
       const mismatchResponse = createProtocolMismatchResponse(check, id);
-      if (id !== undefined) {
-        const handler = this.messageHandlers.get(id);
-        handler?.(mismatchResponse);
+      if (ownership.accepted) {
+        this.messageHandlers.get(ownership.operationId)?.(mismatchResponse);
+        this.finishOwnedOperation(ownership.operationId);
       }
-      return mismatchResponse;
+      return {
+        response: mismatchResponse,
+        dispatch: {
+          accepted: false,
+          reason: 'protocol_version_mismatch',
+          expectedGeneration: this.generation,
+          receivedGeneration,
+        },
+      };
     }
 
-    // Protocol version verified: safe to accept transferred buffers and dispatch.
+    const response = candidate as unknown as ProofWorkerResponse;
+    if (!ownership.accepted) {
+      logger.warn('Ignored worker message outside the current ownership', {
+        reason: ownership.reason,
+        expectedGeneration: ownership.expectedGeneration,
+        receivedGeneration: ownership.receivedGeneration,
+      });
+      return { response, dispatch: ownership };
+    }
+
+    // Protocol version and ownership verified: safe to accept transferred buffers and dispatch.
+    const operationId = ownership.operationId;
     const acceptedBuffers = acceptBuffers?.() ?? [];
-    if (id !== undefined && acceptedBuffers.length > 0) {
-      const accountant = this.operationMemory.get(id);
+    if (acceptedBuffers.length > 0) {
+      const accountant = this.operationMemory.get(operationId);
       if (accountant) {
         const transferredBytes = acceptedBuffers.reduce(
           (total, buffer) => total + buffer.byteLength,
@@ -618,12 +821,36 @@ export class ProofWorkerManager {
         accountant.allocate('proof', transferredBytes);
       }
     }
-    const response = candidate as unknown as ProofWorkerResponse;
-    if (id !== undefined) {
-      const handler = this.messageHandlers.get(id);
-      handler?.(response);
+
+    if (response.type === 'progress') {
+      this.progressHandlers.get(operationId)?.(response);
+    } else if (response.type === 'success' || response.type === 'error') {
+      this.messageHandlers.get(operationId)?.(response);
+      this.finishOwnedOperation(operationId);
     }
-    return response;
+    return { response, dispatch: ownership };
+  }
+
+  /**
+   * Validate and dispatch an incoming worker message, returning the accepted
+   * response or a reload-required protocol mismatch response.
+   */
+  handleWorkerMessage(
+    rawMessage: unknown,
+    acceptBuffers?: () => readonly ArrayBuffer[]
+  ): ProofWorkerResponse {
+    return this.routeWorkerMessage(rawMessage, acceptBuffers).response;
+  }
+
+  /**
+   * Same routing as `handleWorkerMessage`, returning the ownership verdict
+   * (accepted, or why the message was ignored).
+   */
+  dispatchWorkerMessage(
+    rawMessage: unknown,
+    acceptBuffers?: () => readonly ArrayBuffer[]
+  ): WorkerMessageDispatchResult {
+    return this.routeWorkerMessage(rawMessage, acceptBuffers).dispatch;
   }
 
   /**
@@ -730,7 +957,14 @@ export class ProofWorkerManager {
         accountant.releaseAll('cancelled');
       }
     }
+    if (this.activeOwner !== null) {
+      this.cancelledGenerations.add(this.activeOwner.generation);
+      this.activeOwner = null;
+    }
+    this.generation += 1;
     this.messageHandlers.clear();
+    this.progressHandlers.clear();
+    this.operationGenerations.clear();
     this.isInitialized = false;
     logger.info('Worker manager destroyed');
   }
