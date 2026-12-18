@@ -50,9 +50,13 @@ TX_2 = "22" * 32
 @pytest.fixture(autouse=True)
 def _reset_indexer_state():
     """Ensure each test starts with a clean in-memory indexer cursor/manifest."""
-    save_indexer_cursor("soroban_events", "")
+    import db
+
+    db._INDEXER_STATE.clear()
+    db._INDEXED_EVENTS.clear()
     yield
-    save_indexer_cursor("soroban_events", "")
+    db._INDEXER_STATE.clear()
+    db._INDEXED_EVENTS.clear()
 
 
 # ---------------------------------------------------------------------------

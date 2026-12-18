@@ -15,6 +15,8 @@ const API_BASE = import.meta.env.VITE_API_BASE ?? 'http://127.0.0.1:5050'
 const CONTRACT_ID = import.meta.env.VITE_HARPOCRATES_REGISTRY_ID ?? ''
 export type ExtractResult = {
   hasHarpocratesMetadata: boolean
+  /** Embedded metadata hash, when the extract API returns one (#911 envelope check). */
+  metadataHash?: string
 }
 
 /** Ask the Flask service to extract steganographic metadata from a video. */

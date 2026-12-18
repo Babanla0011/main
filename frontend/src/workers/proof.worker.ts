@@ -177,6 +177,7 @@ self.onmessage = async (event: MessageEvent<ProofWorkerMessage>) => {
           } as ProofWorkerResponse);
         }
         self.postMessage({
+          protocolVersion: PROOF_WORKER_PROTOCOL_VERSION,
           type: 'teardown_ack',
           id: messageId,
           generation: message.generation,
@@ -224,10 +225,10 @@ self.onmessage = async (event: MessageEvent<ProofWorkerMessage>) => {
   }
 };
 
-self.onerror = (event: ErrorEvent) => {
+self.addEventListener('error', (event: ErrorEvent) => {
   logger.error('Worker global error', {
     error: event.message,
     filename: event.filename,
     lineno: event.lineno,
   });
-};
+});

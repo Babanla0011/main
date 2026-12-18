@@ -1,12 +1,13 @@
-/*
- * useEvidence — manages the full evidence creation flow: hashing → embedding → (optional) Noir proving → Stellar registration.
+/**
+ * useEvidence — manages the full evidence creation flow:
+ * hashing → embedding → (optional) Noir proving → Stellar registration.
  *
  * Source-file hashing runs chunk-by-chunk inside a dedicated Web Worker with
  * byte-level progress, keeping the UI responsive for large videos.
  *
- * Silent Witness proving runs in a cancellable Web Worker so the UI keeps responsive
- * and in-flight proofs can be aborted without leaking witness material (see
- * docs/proof-worker.md).
+ * Silent Witness proving runs in a cancellable Web Worker so the UI stays
+ * responsive and in-flight proofs can be aborted without leaking witness
+ * material (see docs/proof-worker.md).
  */
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
@@ -21,17 +22,25 @@ import type {
 } from '../types'
 import type { RegisterProofResult } from '../stellarTypes'
 import type { HashProgress } from '../utils'
+import { FlowCancelledError, isCancellationError, throwIfAborted } from '../utils'
 import {
   ProofWorkerClient,
   ProofWorkerError,
 } from '../workers/proofWorkerClient'
 import { hashFileInWorker } from '../workers/fileHashWorkerClient'
 import { appConfig } from '../config'
+import { silentWitnessEpoch } from '../circuitInputSchema'
 import {
   buildProofPreparationPreview,
   PROOF_PREPARATION_VERIFIER_SCOPE,
   type ProofPreparationPreviewResult,
 } from '../proofPreparationPreview'
+import {
+  ApiClientError,
+  isAdmissionError,
+  toAdmissionReason,
+  isInvalidEvidenceError,
+} from '../services/apiError'
 import {
   classifyInterruptedSession,
   type InterruptedUploadSession,
@@ -79,6 +88,27 @@ const CANCELLED_MESSAGES: Record<Stage, string> = {
   cancelled: 'Request cancelled.',
 }
 
+export type NetworkMismatchRecoveryState = {
+  /** Human-readable name of the network required by the deployed contract (e.g. "Testnet"). */
+  requiredNetwork: string
+  /** Human-readable name of the wallet's currently reported network (e.g. "Mainnet"), or "Unavailable". */
+  currentWalletNetwork: string
+  /** Non-identifying explanation of the mismatch. */
+  reason: string
+  /** Actionable remediation guidance for switching networks. */
+  remediation: string
+  /** True while a fresh network and evidence-intent validation is in progress. */
+  isValidating: boolean
+  /** Snapshot of the evidence intent active when the mismatch was detected. */
+  intent: {
+    proofId: string
+    tier: IdentityTier
+    videoHash: string
+  } | null
+  /** Optional privacy-safe error message from the most recent re-validation attempt. */
+  validationError: string | null
+}
+
 export type EvidenceReviewSnapshot = {
   /** Selected identity tier being registered. */
   tier: IdentityTier
@@ -97,6 +127,8 @@ export type EvidenceReviewSnapshot = {
   videoHash: string
   metadataHash: string
   sourceHash: string
+  /** Grantor the proof is registered on behalf of (delegated Tier 2/3 only), or null for direct registration. */
+  grantor: string | null
 }
 
 /**
@@ -109,6 +141,7 @@ export async function computeStatementDigest(input: {
   metadataHash: string
   proofId: string
   networkPassphrase: string
+  grantor?: string | null
 }): Promise<string> {
   const { sha256 } = await import('../utils')
   const canonical = JSON.stringify({
@@ -118,6 +151,8 @@ export async function computeStatementDigest(input: {
     metadataHash: input.metadataHash,
     proofId: input.proofId,
     network: input.networkPassphrase,
+    // Only bound when delegated, so direct-registration digests are unchanged.
+    ...(input.grantor ? { grantor: input.grantor } : {}),
   })
   return sha256(canonical)
 }
@@ -147,19 +182,32 @@ export type UseEvidenceReturn = {
   acknowledgedSensitiveFields: string[]
   /** Record explicit operator acknowledgement for newly exposed sensitive export fields. */
   acknowledgeSensitiveFields: (keys: string[]) => void
+  /** Privacy-safe accessible explanation when replacing a file clears prior state. */
+  evidenceChangeNotice?: string | null
+  clearEvidenceChangeNotice?: () => void
   registration: RegisterProofResult | null
   networkMismatch: string | null
   /** Guided recovery state when the wallet network does not match the required contract network. */
   networkMismatchRecovery: NetworkMismatchRecoveryState | null
   isCancellable: boolean
+  admissionState: UploadAdmissionState | null
+  uploadErrorKind: UploadErrorKind
+  isRejectedUpload: boolean
+  isInvalidEvidence: boolean
   /** Active pre-registration review snapshot, or null when closed/invalidated. */
   review: EvidenceReviewSnapshot | null
   /** Privacy-safe reason explaining why a previously opened review was invalidated. */
   reviewInvalidatedReason: string | null
-  openReview: () => Promise<void>
+  /** Open the pre-registration review; pass the grantor for delegated registration. */
+  openReview: (grantor?: string) => Promise<void>
   closeReview: () => void
   handleEvidence: (nextFile: File | null) => Promise<void>
+  retryUpload: () => Promise<void>
+  /** Retry evidence processing tied to the reviewed file identity. */
+  retryEvidence: () => Promise<void>
   registerProof: (wallet: string, grantor?: string) => Promise<void>
+  /** Re-validate the wallet network and selected evidence intent before allowing registration to resume. */
+  revalidateNetworkMismatch: (wallet: string) => Promise<boolean>
   cancelEvidence: () => void
   /** Cancel an in-flight Silent Witness proof generation (no-op if idle). */
   cancelProving: () => void
@@ -193,7 +241,16 @@ type ReviewFingerprint = {
   tier: IdentityTier
   credentialSeed: string
   nullifierSeed: string
+  grantor: string | null
 }
+
+function normalizeGrantor(grantor?: string): string | null {
+  const trimmed = grantor?.trim()
+  return trimmed ? trimmed : null
+}
+
+const DELEGATION_TIER_MESSAGE =
+  'Delegated registration is only available for Consistent Source and Public Seal proofs.'
 
 export function useEvidence(): UseEvidenceReturn {
   const [selectedTier, setSelectedTierState] = useState<IdentityTier>('silent')
@@ -205,6 +262,7 @@ export function useEvidence(): UseEvidenceReturn {
   const [credentialSeed, setCredentialSeedState] = useState<string>('')
   const [nullifierSeed, setNullifierSeedState] = useState<string>('')
   const [message, setMessage] = useState<string>('Upload evidence to begin.')
+  const [evidenceChangeNotice, setEvidenceChangeNotice] = useState<string | null>(null)
   const [evidenceNotes, setEvidenceNotesState] = useState<string>('')
   const evidenceNotesRef = useRef<string>('')
   const notesEditSeqRef = useRef<number>(0)
@@ -216,10 +274,15 @@ export function useEvidence(): UseEvidenceReturn {
   } | null>(null)
   const [registration, setRegistration] = useState<RegisterProofResult | null>(null)
   const [networkMismatch, setNetworkMismatch] = useState<string | null>(null)
+  const [networkMismatchRecovery, setNetworkMismatchRecovery] =
+    useState<NetworkMismatchRecoveryState | null>(null)
+  const [acknowledgedSensitiveFields, setAcknowledgedSensitiveFields] = useState<string[]>([])
+  const [admissionState, setAdmissionState] = useState<UploadAdmissionState | null>(null)
+  const [uploadErrorKind, setUploadErrorKind] = useState<UploadErrorKind>('none')
   const [review, setReview] = useState<EvidenceReviewSnapshot | null>(null)
   const [reviewInvalidatedReason, setReviewInvalidatedReason] = useState<string | null>(null)
   // Keep retries safe: a completed proof/wallet pair must never be submitted twice.
-  const registrationInFlightedRef = useRef<boolean>(false)
+  const registrationInFlightRef = useRef<boolean>(false)
   const completedRegistrationRef = useRef<string | null>(null)
   const pendingPersistenceRef = useRef<PendingRegistration | null>(null)
   const processedVideoUrlRef = useRef<string>('')
@@ -230,15 +293,17 @@ export function useEvidence(): UseEvidenceReturn {
   const reviewFingerprintRef = useRef<ReviewFingerprint | null>(null)
   const reviewSeqRef = useRef<number>(0)
 
-  // Sequence guard + abort plumbing so stale uploads/proofs cannot clobber a
-  // newer flow or a reset caused by cancellation.
-  const seqRef = useRef<number>(0)
+  // Sequence guard + abort plumbing so stale uploads/proofs cannot clobber
+  // a newer flow or a reset caused by cancellation.
+  const seqRef = useRef(0)
   const abortRef = useRef<AbortController | null>(null)
   const proofClientRef = useRef<ProofWorkerClient | null>(null)
   const proofRequestIdRef = useRef<string | null>(null)
   const stageRef = useRef<Stage>('idle')
   const proofRef = useRef<ProofPackage | null>(null)
   const selectedTierRef = useRef<IdentityTier>('silent')
+  // Tracks last announced hashing percentage to avoid duplicate live-region messages.
+  const lastAnnouncedPercentageRef = useRef<number>(-1)
   const proveAbortRef = useRef<AbortController | null>(null)
   const evidenceFlowAbortRef = useRef<AbortController | null>(null)
   const cachedFileHashRef = useRef<{
@@ -300,6 +365,18 @@ export function useEvidence(): UseEvidenceReturn {
 
   const isCancellable = stage === 'hashing' || stage === 'embedding' || stage === 'proving'
 
+  function clearProcessedVideoUrl() {
+    if (processedVideoUrlRef.current) {
+      URL.revokeObjectURL(processedVideoUrlRef.current)
+      processedVideoUrlRef.current = ''
+    }
+    setProcessedVideoUrl('')
+  }
+
+  function clearEvidenceChangeNotice() {
+    setEvidenceChangeNotice(null)
+  }
+
   function clearReviewState() {
     reviewSeqRef.current += 1
     reviewRef.current = null
@@ -344,8 +421,13 @@ export function useEvidence(): UseEvidenceReturn {
     )
   }
 
-  async function openReview() {
+  async function openReview(grantorInput?: string) {
     if (!proof || isCancellable) return
+    const grantor = normalizeGrantor(grantorInput)
+    if (grantor && selectedTier === 'silent') {
+      setMessage(DELEGATION_TIER_MESSAGE)
+      return
+    }
     const reviewSeq = ++reviewSeqRef.current
     const fingerprint: ReviewFingerprint = {
       file,
@@ -353,6 +435,7 @@ export function useEvidence(): UseEvidenceReturn {
       tier: selectedTier,
       credentialSeed,
       nullifierSeed,
+      grantor,
     }
     const { CONTRACT_NETWORK_PASSPHRASE } = await import('../stellar')
     const { networkName } = await import('../networkGuard')
@@ -362,6 +445,7 @@ export function useEvidence(): UseEvidenceReturn {
       metadataHash: proof.metadataHash,
       proofId: proof.proofId,
       networkPassphrase: CONTRACT_NETWORK_PASSPHRASE,
+      grantor,
     })
     if (reviewSeqRef.current !== reviewSeq) return
     const snapshot: EvidenceReviewSnapshot = {
@@ -375,6 +459,7 @@ export function useEvidence(): UseEvidenceReturn {
       videoHash: proof.videoHash,
       metadataHash: proof.metadataHash,
       sourceHash: proof.sourceHash,
+      grantor,
     }
     reviewRef.current = snapshot
     reviewFingerprintRef.current = fingerprint
@@ -404,6 +489,23 @@ export function useEvidence(): UseEvidenceReturn {
     setProof(null)
     setFile(null)
     setRegistration(null)
+    setNetworkMismatch(null)
+    setNetworkMismatchRecovery(null)
+    setAcknowledgedSensitiveFields([])
+  }
+
+  function acknowledgeSensitiveFields(keys: string[]) {
+    if (!keys.length) return
+    setAcknowledgedSensitiveFields((prev) => {
+      const merged = new Set(prev)
+      for (const key of keys) {
+        if (typeof key === 'string' && key.length > 0) {
+          merged.add(key)
+        }
+      }
+      return Array.from(merged)
+    })
+    setEvidenceChangeNotice(null)
     setAdmissionState(null)
     setUploadErrorKind('none')
   }
@@ -432,6 +534,45 @@ export function useEvidence(): UseEvidenceReturn {
 
   async function handleEvidence(nextFile: File | null) {
     if (!nextFile) return
+
+    const hadPriorEvidence =
+      hasSelectedEvidenceRef.current ||
+      Boolean(file || proof || registration || processedVideoUrlRef.current)
+
+    setAdmissionState(null)
+    setUploadErrorKind('none')
+
+    const prevReviewed = reviewedFileRef.current
+    const isSameReviewedFile =
+      prevReviewed !== null &&
+      (prevReviewed.file === nextFile ||
+        (prevReviewed.name === nextFile.name &&
+          prevReviewed.size === nextFile.size &&
+          prevReviewed.lastModified === nextFile.lastModified))
+
+    if (!prevReviewed) {
+      reviewedFileRef.current = {
+        file: nextFile,
+        name: nextFile.name,
+        size: nextFile.size,
+        lastModified: nextFile.lastModified,
+      }
+    } else if (!isSameReviewedFile) {
+      // Selecting a different file resets the reviewed file identity and clears previous notes
+      reviewedFileRef.current = {
+        file: nextFile,
+        name: nextFile.name,
+        size: nextFile.size,
+        lastModified: nextFile.lastModified,
+      }
+      notesEditSeqRef.current += 1
+      evidenceNotesRef.current = ''
+      setEvidenceNotesState('')
+    } else {
+      // Retrying or re-submitting the same reviewed file identity:
+      // keep the updated File instance and preserve user-entered evidence notes
+      reviewedFileRef.current = { ...prevReviewed, file: nextFile }
+    }
 
     if (reviewRef.current !== null) {
       invalidateReview(
@@ -489,13 +630,16 @@ export function useEvidence(): UseEvidenceReturn {
       if (isCacheHit) {
         sourceHash = cached.digest
       } else {
+        lastAnnouncedPercentageRef.current = -1
         sourceHash = await hashFileInWorker(
           nextFile,
           (progress) => {
             if (!isCurrentFlow()) return
             setHashProgress(progress)
             if (progress.percentage !== lastAnnouncedPercentageRef.current) {
-              setMessage(`Hashing video locally in the browser: ${progress.percentage}% (${progress.processedBytes.toLocaleString()} / ${progress.totalBytes.toLocaleString()} bytes).`);
+              setMessage(
+                `Hashing video locally in the browser: ${progress.percentage}% (${progress.processedBytes.toLocaleString()} / ${progress.totalBytes.toLocaleString()} bytes).`,
+              )
               lastAnnouncedPercentageRef.current = progress.percentage;
             }
           },
@@ -554,6 +698,9 @@ export function useEvidence(): UseEvidenceReturn {
         actionHint: 'none',
       })
       setUploadErrorKind('none')
+      // A completed run supersedes any earlier interruption; later registration errors are not upload interruptions.
+      setInterruptedFile(null)
+      setInterruptedAt(null)
       setStage('ready')
       setMessage('Embedded evidence package is ready for Stellar registration.')
     } catch (error) {
@@ -595,6 +742,23 @@ export function useEvidence(): UseEvidenceReturn {
     }
   }
 
+  async function retryEvidence() {
+    const reviewed = reviewedFileRef.current
+    if (!reviewed || !reviewed.file) {
+      return
+    }
+    // Keep the retry action strictly tied to the reviewed file identity
+    if (
+      file &&
+      (file.name !== reviewed.name ||
+        file.size !== reviewed.size ||
+        file.lastModified !== reviewed.lastModified)
+    ) {
+      return
+    }
+    await handleEvidence(reviewed.file)
+  }
+
   async function registerProof(wallet: string, grantor?: string) {
     if (!proof) return
 
@@ -607,12 +771,13 @@ export function useEvidence(): UseEvidenceReturn {
       fingerprint.proofId === proof.proofId &&
       fingerprint.tier === selectedTier &&
       fingerprint.credentialSeed === credentialSeed &&
-      fingerprint.nullifierSeed === nullifierSeed
+      fingerprint.nullifierSeed === nullifierSeed &&
+      fingerprint.grantor === normalizeGrantor(grantor)
 
     if (!reviewMatchesCurrentState) {
       if (activeReview !== null) {
         invalidateReview(
-          'Review invalidated because the source file or proof parameters changed. Review again before registering.',
+          'Review invalidated because the source file, proof parameters or delegation grantor changed. Review again before registering.',
         )
       } else {
         setMessage(
@@ -684,7 +849,11 @@ export function useEvidence(): UseEvidenceReturn {
       return
     }
 
-    const effectiveGrantor = grantor?.trim() ? grantor.trim() : undefined
+    const effectiveGrantor = normalizeGrantor(grantor) ?? undefined
+    if (effectiveGrantor && selectedTier === 'silent') {
+      setMessage(DELEGATION_TIER_MESSAGE)
+      return
+    }
     const registrationKey = effectiveGrantor
       ? `${proof.proofId}:${wallet}:${effectiveGrantor}`
       : `${proof.proofId}:${wallet}`
@@ -698,11 +867,11 @@ export function useEvidence(): UseEvidenceReturn {
         setMessage('A completed registration still needs to be saved. Please retry it first.')
         return
       }
-      if (registrationInFlightedRef.current) {
+      if (registrationInFlightRef.current) {
         setMessage('Registration is already in progress. Please wait for its result.')
         return
       }
-      registrationInFlightedRef.current = true
+      registrationInFlightRef.current = true
       setMessage('Saving the completed Stellar registration.')
       try {
         const { persistRegistration } = await import('../services/evidenceService')
@@ -717,51 +886,84 @@ export function useEvidence(): UseEvidenceReturn {
         setStage('error')
         setMessage(error instanceof Error ? error.message : 'Could not save the Stellar registration.')
       } finally {
-        registrationInFlightedRef.current = false
+        registrationInFlightRef.current = false
       }
       return
     }
-    if (registrationInFlightedRef.current) {
+    if (registrationInFlightRef.current) {
       setMessage('Registration is already in progress. Please wait for its result.')
       return
     }
-    registrationInFlightedRef.current = true
+    registrationInFlightRef.current = true
+    const seq = seqRef.current
 
     setMessage(`Submitting ${selectedTierMeta.title} proof to Stellar Testnet.`)
 
     try {
       const proofForRegistration =
         selectedTier === 'silent' && !proof.silentWitness
-          ? await attachSilentWitnessProof(proof, seqRef.current, abortRef.current?.signal)
+          ? await attachSilentWitnessProof(proof, seq, abortRef.current?.signal)
           : proof
-      if (seqRef.current !== seqRef.current) return
+      if (seq !== seqRef.current) return
 
       const { registerProofOnStellar } = await import('../stellar')
       const result = await registerProofOnStellar({
         contractId: CONTRACT_ID,
         publicKey: wallet,
-        proof: proofForRegistration,
+        tier: selectedTier,
+        videoHash: proofForRegistration.videoHash,
+        metadataHash: proofForRegistration.metadataHash,
+        proofId: proofForRegistration.proofId,
+        grantor: effectiveGrantor,
+        silentWitness: proofForRegistration.silentWitness
+          ? {
+              publicInputs: proofForRegistration.silentWitness.publicInputs,
+              proof: proofForRegistration.silentWitness.proof,
+            }
+          : undefined,
       })
+
+      // Preserve the confirmed chain result before persistence. A retry after
+      // a database failure must save this result, never submit the proof again.
       pendingPersistenceRef.current = {
         key: registrationKey,
         proof: proofForRegistration,
         result,
         wallet,
       }
+      setRegistration(result)
+
       const { persistRegistration } = await import('../services/evidenceService')
       await persistRegistration(proofForRegistration, result, wallet)
+
       pendingPersistenceRef.current = null
-      completedRegistrationRef.current = registrationKey
-      clearReviewState()
-      setRegistration(result)
       setEvidenceChangeNotice(null)
+      clearReviewState()
       setStage('registered')
+      completedRegistrationRef.current = registrationKey
       setMessage(`Registration submitted with Stellar status: ${result.status}.`)
     } catch (error) {
+      if (seq !== seqRef.current) return
+      if (isCancellationError(error) || abortRef.current?.signal.aborted) {
+        setStage('cancelled')
+        setMessage(CANCELLED_MESSAGES.proving)
+        return
+      }
+      if (error instanceof ProofWorkerError && error.code === 'CANCELLED') {
+        setStage('ready')
+        setMessage('Proof generation cancelled. Witness buffers were discarded; you can register again when ready.')
+        return
+      }
       setStage('error')
-      setMessage(error instanceof Error ? error.message : 'Stellar registration failed.')
+      const safeMessage =
+        error instanceof ProofWorkerError
+          ? error.message
+          : error instanceof Error
+            ? error.message
+            : 'Stellar registration failed.'
+      setMessage(safeMessage)
     } finally {
-      registrationInFlightedRef.current = false
+      registrationInFlightRef.current = false
     }
   }
 
@@ -881,74 +1083,87 @@ export function useEvidence(): UseEvidenceReturn {
   }
 
   async function attachSilentWitnessProof(
-    baseProof: ProofPackage,
+    nextProof: ProofPackage,
     seq: number,
     signal?: AbortSignal,
   ): Promise<ProofPackage> {
-    const client = getProofClient()
-    const requestId = crypto.randomUUID()
-    proofRequestIdRef.current = requestId
-    const controller = new AbortController()
-    proveAbortRef.current = controller
-    if (signal) {
-      if (signal.aborted) controller.abort()
-      else signal.addEventListener('abort', () => controller.abort())
+    if (!credentialSeed.trim() || !nullifierSeed.trim()) {
+      throw new Error('Silent Witness requires your credential and nullifier seeds.')
     }
 
     setStage('proving')
-    setMessage('Generating Silent Witness ZK proof locally.')
+    setMessage('Generating Noir UltraHonk proof in this browser.')
 
+    const { fieldSecret } = await import('../utils')
+    throwIfAborted(signal)
+    const [credentialSecret, nullifierSecret] = await Promise.all([
+      fieldSecret('credential', credentialSeed.trim()),
+      fieldSecret('nullifier', nullifierSeed.trim()),
+    ])
+    throwIfAborted(signal)
+
+    const silentWitness = await runProver(nextProof, credentialSecret, nullifierSecret)
+    if (seq !== seqRef.current) return nextProof
+    throwIfAborted(signal)
+
+    const nextWithProof: ProofPackage = { ...nextProof, silentWitness }
+    setProof(nextWithProof)
+    return nextWithProof
+  }
+
+  async function runProver(
+    nextProof: ProofPackage,
+    credentialSecret: string,
+    nullifierSecret: string,
+  ): Promise<SilentWitnessProof> {
+    const client = getProofClient()
+    const { requestId, result } = client.generate({
+      videoHash: nextProof.videoHash,
+      credentialSecret,
+      nullifierSecret,
+    })
+    proofRequestIdRef.current = requestId
     try {
-      const silentWitness: SilentWitnessProof = await client.generateProof({
-        requestId,
-        videoHash: baseProof.videoHash,
-        credentialSecret: credentialSeed,
-        nullifierSecret: nullifierSeed,
-        inputSchemaVersion: CIRCUIT_INPUT_SCHEMA_VERSION,
-        verifierScope: PROOF_PREPARATION_VERIFIER_SCOPE,
-        epoch: silentWitnessEpoch(),
-        signal: controller.signal,
-        onProgress: () => {
-          if (seqRef.current !== seq) return
-        },
-      })
-      if (seqRef.current !== seq) throw new Error('Stale proof result ignored.')
-      return { ...baseProof, silentWitness }
+      const silentWitness = await result
+      proofRequestIdRef.current = null
+      return silentWitness
     } catch (error) {
+      proofRequestIdRef.current = null
       if (error instanceof ProofWorkerError && error.code === 'CANCELLED') {
-        throw new Error('Proof generation cancelled.', { cause: error })
+        throw new FlowCancelledError('Proof generation cancelled.')
       }
       throw error
-    } finally {
-      if (proofRequestIdRef.current === requestId) {
-        proofRequestIdRef.current = null
-      }
-      if (proveAbortRef.current === controller) {
-        proveAbortRef.current = null
-      }
     }
   }
 
   function cancelEvidence() {
-    const currentStage = stageRef.current
-    if (currentStage !== 'hashing' && currentStage !== 'embedding' && currentStage !== 'proving') {
-      return
-    }
+    if (!isCancellable) return
+
+    const sourceStage = stageRef.current
     // Capture the interrupted file and timestamp before resetting state so the
     // recovery banner can classify the session after the user navigates away
     // and returns to the studio.
     setInterruptedFile(file)
     setInterruptedAt(Date.now())
+    // Abort the hashing/embedding flow too, so a late result cannot overwrite 'cancelled'.
     evidenceFlowAbortRef.current?.abort()
     evidenceFlowAbortRef.current = null
-    if (currentStage === 'proving') {
-      cancelProving()
-    }
+    proveAbortRef.current?.abort()
     resetFlow()
     setHashProgress(null)
     setStage('cancelled')
-    setMessage(CANCELLED_MESSAGES[currentStage])
+    setMessage(CANCELLED_MESSAGES[sourceStage])
   }
+
+  async function retryUpload() {
+    if (file) {
+      await handleEvidence(file)
+    }
+  }
+
+  const isRejectedUpload =
+    uploadErrorKind === 'admission_rejected' && admissionState?.status === 'rejected'
+  const isInvalidEvidence = uploadErrorKind === 'invalid_evidence'
 
   // ---------------------------------------------------------------------------
   // Interrupted-upload recovery
@@ -1018,15 +1233,22 @@ export function useEvidence(): UseEvidenceReturn {
     proofPreparation,
     acknowledgedSensitiveFields,
     acknowledgeSensitiveFields,
+    evidenceChangeNotice,
+    clearEvidenceChangeNotice,
     registration,
     networkMismatch,
     networkMismatchRecovery,
     isCancellable,
+    admissionState,
+    uploadErrorKind,
+    isRejectedUpload,
+    isInvalidEvidence,
     review,
     reviewInvalidatedReason,
     openReview,
     closeReview,
     handleEvidence,
+    retryUpload,
     retryEvidence,
     registerProof,
     revalidateNetworkMismatch,

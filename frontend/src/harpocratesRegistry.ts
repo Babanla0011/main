@@ -16,11 +16,13 @@ import {
   scBytes32,
   scU32,
 } from './stellarEncoding'
+import { assertReleaseCompatibility } from './releaseCompatibility'
+import type { TransactionStateMachine } from './transactionStateMachine'
+import { sha256 } from './utils'
 import type {
-  ChainDisputeRecord,
-  DelegationRecord,
   ChainProofRecord,
   ChainVerifierState,
+  DelegationRecord,
   Hex32,
   IdentityTier,
   IssuerRecord,
@@ -37,8 +39,8 @@ const RPC_URL = import.meta.env.VITE_STELLAR_RPC_URL ?? 'https://soroban-testnet
 
 /**
  * The network passphrase the deployed contract was built against.
- * Exported so network-guard code can compare it with the wallet's deported
- * network without duplicating the constant.
+ * Exported so network-guard code can compare it with the wallet's
+ * reported network without duplicating the constant.
  */
 export const CONTRACT_NETWORK_PASSPHRASE: string = Networks.TESTNET
 
@@ -96,9 +98,27 @@ function resolveStatus(
   return 'FAILED'
 }
 
+const STELLAR_ADDRESS = /^[GC][A-Z2-7]{55}$/
+
+function normalizeGrantor(input: RegisterProofInput): string | undefined {
+  const grantor = input.grantor?.trim()
+  if (!grantor) return undefined
+  if (input.tier === 'silent') {
+    throw new Error('Delegated registration is only available for Consistent Source and Public Seal proofs.')
+  }
+  if (!STELLAR_ADDRESS.test(grantor)) {
+    throw new Error('Grantor address must be a valid 56-character Stellar address (starting with G or C).')
+  }
+  if (grantor.toUpperCase() === input.publicKey.trim().toUpperCase()) {
+    throw new Error('Grantor cannot be your own wallet address. Use direct registration instead.')
+  }
+  return grantor
+}
+
 export function normalizeRegisterProofInput(input: RegisterProofInput): NormalizedRegisterProofInput {
   return {
     ...input,
+    grantor: normalizeGrantor(input),
     videoHash: asHex32(input.videoHash, 'videoHash'),
     metadataHash: asHex32(input.metadataHash, 'metadataHash'),
     proofId: asHex32(input.proofId, 'proofId'),
@@ -404,22 +424,24 @@ export async function getIssuerRecord(
   if (!native) return null
 
   return {
-    address: native.address ?? issuer,
-    tier: Number(native.tier),
+    metadataHash: bytesToHex(native.metadata_hash),
     active: Boolean(native.active),
-    registeredAt: toUnixSeconds(native.registered_at),
   }
 }
 
-
-export async function getVerifierState(
+/**
+ * Read the number of open disputes for a proof ID.
+ *
+ * Simulation-only read following the pattern of `getProofHistoryCount`; no
+ * signing is required. Resolves to `null` when the contract returns an
+ * empty `Option`.
+ */
+export async function getOpenDisputeCount(
   contractId: string,
+  proofId: string,
   sourceAddress?: string,
-): Promise<ChainVerifierState | null> {
-  const source = sourceAddress || READONLY_SOURCE
-  if (!source) {
-    throw new Error('Set VITE_STELLAR_READONLY_SOURCE or connect a wallet for on-chain verification.')
-  }
+): Promise<number | null> {
+  const source = requireReadSource(sourceAddress)
 
   const server = new rpc.Server(RPC_URL)
   const account = await server.getAccount(source)
@@ -428,7 +450,7 @@ export async function getVerifierState(
     fee: BASE_FEE,
     networkPassphrase: NETWORK_PASSPHRASE,
   })
-    .addOperation(contract.call('get_verifier_state' satisfies RegistryMethod))
+    .addOperation(contract.call('get_open_dispute_count' satisfies RegistryMethod, scBytes32(asHex32(proofId, 'proofId'))))
     .setTimeout(30)
     .build()
 
@@ -441,31 +463,24 @@ export async function getVerifierState(
   }
 
   const native = simulation.result?.retval ? scValToNative(simulation.result.retval) : null
-  if (!native) return null
+  if (native === null || native === undefined) return null
 
-  return {
-    activeVerifier: native.active_verifier ? String(native.active_verifier) : null,
-    pendingVerifier: native.pending_verifier ? String(native.pending_verifier) : null,
-    previousVerifier: native.previous_verifier ? String(native.previous_verifier) : null,
-    activationLedger: String(native.activation_ledger),
-    overlapWindow: String(native.overlap_window),
-    rollbackWindow: String(native.rollback_window),
-    rollbackWindowEnd: String(native.rollback_window_end),
-  }
+  return Number(native)
 }
 
 // ---------------------------------------------------------------------------
 // Dispute Workflow (#contracts/DISPUTE.md)
 // ---------------------------------------------------------------------------
 
-export enum DisputeReason {
-  ContentError = 1,
-  MetadataError = 2,
-  TierMismatch = 3,
-  CredentialLapsed = 4,
-  PrivacyViolation = 5,
-  Other = 6,
-}
+export const DisputeReason = {
+  ContentError: 1,
+  MetadataError: 2,
+  TierMismatch: 3,
+  CredentialLapsed: 4,
+  PrivacyViolation: 5,
+  Other: 6,
+} as const
+export type DisputeReason = (typeof DisputeReason)[keyof typeof DisputeReason]
 
 export const DISPUTE_REASON_LABELS: Record<DisputeReason, string> = {
   [DisputeReason.ContentError]: 'Content error (tampered or invalid video/content)',
@@ -476,13 +491,14 @@ export const DISPUTE_REASON_LABELS: Record<DisputeReason, string> = {
   [DisputeReason.Other]: 'Other',
 }
 
-export enum DisputeStatus {
-  Open = 1,
-  Responded = 2,
-  Resolved = 3,
-  Dismissed = 4,
-  Superseded = 5,
-}
+export const DisputeStatus = {
+  Open: 1,
+  Responded: 2,
+  Resolved: 3,
+  Dismissed: 4,
+  Superseded: 5,
+} as const
+export type DisputeStatus = (typeof DisputeStatus)[keyof typeof DisputeStatus]
 
 export const DISPUTE_STATUS_LABELS: Record<DisputeStatus, string> = {
   [DisputeStatus.Open]: 'Open',
@@ -625,9 +641,6 @@ export async function openDispute(
     machine?.send({ type: 'TX_HASH_RECEIVED', hash })
 
     const txState = initialTxState(submitted.status)
-    if (submitted.status === 'SUCCESS') {
-      machine?.send({ type: 'CONFIRMED' })
-    }
 
     return {
       hash,
@@ -699,9 +712,6 @@ export async function respondDispute(
     machine?.send({ type: 'TX_HASH_RECEIVED', hash })
 
     const txState = initialTxState(submitted.status)
-    if (submitted.status === 'SUCCESS') {
-      machine?.send({ type: 'CONFIRMED' })
-    }
 
     return {
       hash,
@@ -715,8 +725,61 @@ export async function respondDispute(
   }
 }
 
+/**
+ * Read a dispute record by dispute ID.
+ */
+export async function getDispute(
+  contractId: string,
+  disputeId: string,
+  sourceAddress?: string,
+): Promise<ChainDisputeRecord | null> {
+  const source = sourceAddress || READONLY_SOURCE
+  if (!source) {
+    return null
+  }
 
+  const server = new rpc.Server(RPC_URL)
+  const account = await server.getAccount(source)
+  const contract = new Contract(contractId)
+  const transaction = new TransactionBuilder(account, {
+    fee: BASE_FEE,
+    networkPassphrase: NETWORK_PASSPHRASE,
+  })
+    .addOperation(
+      contract.call(
+        'get_dispute' satisfies RegistryMethod,
+        scBytes32(asHex32(disputeId, 'disputeId')),
+      ),
+    )
+    .setTimeout(30)
+    .build()
 
+  const simulation = await server.simulateTransaction(transaction)
+  if (rpc.Api.isSimulationError(simulation)) {
+    throw new Error(simulation.error)
+  }
+  if (!rpc.Api.isSimulationSuccess(simulation) && !rpc.Api.isSimulationRestore(simulation)) {
+    return null
+  }
+
+  const native = simulation.result?.retval ? scValToNative(simulation.result.retval) : null
+  if (!native) return null
+
+  return {
+    disputeId: bytesToHex(native.dispute_id),
+    proofId: bytesToHex(native.proof_id),
+    reason: Number(native.reason) as DisputeReason,
+    reporterHash: bytesToHex(native.reporter_hash),
+    commitmentHash: bytesToHex(native.commitment_hash),
+    status: Number(native.status) as DisputeStatus,
+    openedAt: Number(native.opened_at),
+    respondDeadline: Number(native.respond_deadline),
+    resolveDeadline: Number(native.resolve_deadline),
+    responseCommitment: native.response_commitment ? bytesToHex(native.response_commitment) : null,
+    resolvedAt: Number(native.resolved_at),
+    supersededBy: native.superseded_by ? bytesToHex(native.superseded_by) : null,
+  }
+}
 
 
 export async function getProofHistory(
@@ -1112,3 +1175,4 @@ export async function getDelegation(
     expiresAt: Number(native.expires_at),
   }
 }
+

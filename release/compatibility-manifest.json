@@ -58,7 +58,7 @@
     {
       "component": "frontend",
       "path": "frontend/src/harpocratesRegistry.ts",
-      "sha256": "a088df22e7417f7344abcbb364bfd95905860b27a808948d102a1f4a642902d7"
+      "sha256": "9d45045149c5d2966f000717e733c880232417ca664bde9a5927ee57cec7c8ee"
     },
     {
       "component": "frontend",
@@ -68,42 +68,42 @@
     {
       "component": "backend",
       "path": "backend/app.py",
-      "sha256": "29246a1474c6d49303c3a5424e21754a1b9b486bc95ed0e199e7e12eb4cdc841"
+      "sha256": "2fd67c75f755b2c74f60042a2537697ab81f55d69d72c16e6bbdf7d097537816"
     },
     {
       "component": "backend",
       "path": "backend/config.py",
-      "sha256": "3329c54d560abd5135967d61ff4cfb5471439e2f2d9838028650b7c482b486e0"
+      "sha256": "b234197791bd9cfa01824bda89941d73fac2d8a96d159fc2b9f6c0c27bdb0d8c"
     },
     {
       "component": "backend",
       "path": "backend/metrics.py",
-      "sha256": "91b783def9be374c33921e3cd2c123a2fdb0ef111b2cf79f51020900686ebb87"
+      "sha256": "48f51348e0c07f8acab5f8a2dbb274f17c63c7053e9cce5e619cc08b62e5a262"
     },
     {
       "component": "circuit",
       "path": "zk/noir/silent_witness/Nargo.toml",
-      "sha256": "10a5d3ecf6efb8ef39317231452986eddc17b97ce0bcba0031b3198c6478f763"
+      "sha256": "6c7e229512105da836add0a78c41396f5b243e7a1f7cdb2cf96f2a76d63fbd28"
     },
     {
       "component": "circuit",
       "path": "zk/noir/silent_witness/src/main.nr",
-      "sha256": "e606a165bfa683da556cedfc32c3a4cc46baa051b50301934e2107a01cd3572c"
+      "sha256": "dc265cdaf1c84b7b05790b7c517202299af3c62c3617a36c76b391e4f2dad5d9"
     },
     {
       "component": "verifier",
       "path": "release/verifier-binding.json",
-      "sha256": "a97a983ff63ccc08ec048e5217bdeb282607aa6e862e92b3f3594d37e30f128b"
+      "sha256": "e2a5d920e1ffa1ffa001acd4ccd3e3ef3a6a577452cc29b3f6b3c5897f922890"
     },
     {
       "component": "registry",
       "path": "contracts/contracts/harpocrates-registry/src/lib.rs",
-      "sha256": "3242a909431f49952276cdd7faac9d4907f616a85222f1e9c97910c09a3b4342"
+      "sha256": "83b3c21e923667b5faa153a16ecb29dfd1fb7fa6c05de94f5ec7d51869c75aac"
     },
     {
       "component": "registry",
       "path": "contracts/contracts/harpocrates-registry/Cargo.toml",
-      "sha256": "ae94654ea843d7a7580156b2dfe5e83c091e75eb7af8d46a7d32f94b105a1183"
+      "sha256": "3b1d0f439836b589b8c7a6eed01a7df478301836c2e754bffb00e8efc52fe189"
     }
   ]
 }

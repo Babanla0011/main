@@ -1,9 +1,6 @@
 name: Compatibility release gate
 
 on:
-  workflow_dispatch:
-  schedule:
-    - cron: '0 6 * * 1'
   pull_request:
     paths:
       - 'release/**'
@@ -23,8 +20,6 @@ on:
       - '.github/PULL_REQUEST_TEMPLATE.md'
       - '.github/workflows/release-gate.yml'
       - '.pre-commit-config.yaml'
-  push:
-      - '.github/workflows/release-gate.yml'
   push:
     branches: [main]
     paths:
@@ -57,14 +52,14 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v7
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v7
         with:
           python-version: '3.12'
       - name: Verify dependency pins and lockfiles
         run: python3 devx/check_dependency_pins.py
+      - name: Check source-path case collisions
+        run: python3 devx/check_case_collisions.py
       - name: Check documented contributor commands
         run: python3 devx/check_contributor_commands.py
       - name: Install backend dependencies
@@ -74,8 +69,6 @@ jobs:
       - name: Verify cross-layer protocol compatibility
         run: python3 devx/protocol_compatibility.py --check
       - name: Publish cross-layer compatibility report
-        if: always()
-        continue-on-error: true
         run: |
           python3 devx/compatibility_report.py --write --stable --check
           python3 devx/compatibility_report.py --verify-existing --stable --check
@@ -97,11 +90,4 @@ jobs:
           python3 devx/check_changelog_fragment.py --labels "$PR_LABELS"
       - name: Exercise negative release-gate paths
         run: python3 -m unittest discover -s devx -p 'test_*.py' -v
-      - name: Upload compatibility report
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: compatibility-report
-          path: release/compatibility-report.json
-          if-no-files-found: ignore
 

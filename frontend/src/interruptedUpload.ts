@@ -99,7 +99,12 @@ export function classifyInterruptedSession(opts: ClassifyOptions): InterruptedUp
     return { category: 'none', fileName: null, interruptedAt: null }
   }
 
-  const fileName = interruptedFile?.name ?? null
+  // No captured interruption (e.g. a registration-stage error): nothing to resume.
+  if (interruptedFile === null) {
+    return { category: 'none', fileName: null, interruptedAt: null }
+  }
+
+  const fileName = interruptedFile.name
 
   // Terminal server errors cannot be retried without changing the input.
   if (stage === 'error' && errorMessage) {

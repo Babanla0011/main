@@ -10,7 +10,7 @@ payload bytes, filenames beyond what Flask already accepted, or secrets.
 
 from __future__ import annotations
 
-import json
+import base64
 import hashlib
 import hmac
 import json
@@ -19,14 +19,16 @@ import re
 import secrets
 import shutil
 import tempfile
+import time
+import uuid
+import weakref
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
 import threading
 from contextlib import contextmanager
-import time
-from dataclasses import dataclass, field
 from enum import Enum
-from datetime import datetime
 from pathlib import Path
-from typing import Any, BinaryIO, Iterable, Optional, Tuple, Union
+from typing import Any, BinaryIO, Callable, Dict, Iterable, Iterator, Mapping, Optional, Tuple, Union
 
 from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
@@ -35,25 +37,7 @@ from werkzeug.datastructures import FileStorage
 from werkzeug.exceptions import ClientDisconnected, RequestEntityTooLarge
 
 UPLOAD_TERMINATED_PREMATURELY = "UPLOAD_TERMINATED_PREMATURELY"
-
-
-
-class PrematureUploadTerminationError(Exception):
-    """Raised when an upload stream disconnects or ends before completion."""
-
-    code = UPLOAD_TERMINATED_PREMATURELY
-    status_code = 400
-
-    def __init__(
-        self,
-        message: str = "upload terminated prematurely before completion",
-        *,
-        bytes_received: int = 0,
-        expected_bytes: int | None = None,
-    ):
-        super().__init__(message)
-        self.bytes_received = bytes_received
-        self.expected_bytes = expected_bytes
+GONE = "GONE"  # mirrors errors.GONE
 _DISCONNECT_EXCEPTIONS = (ClientDisconnected, ConnectionError, EOFError)
 
 # ---------------------------------------------------------------------------
@@ -82,7 +66,7 @@ class UploadHashingProgress:
 
     def __init__(self, max_bytes: int = 0) -> None:
         self._lock = threading.Lock()
-        self._max_bytes = max(0, int(max_bytes))
+        self._max_bytes = max(0, int(max_bytes or 0))  # None = no configured limit
         self._bytes_hashed = 0
         self._chunks_processed = 0
         self._completed = False
@@ -244,22 +228,23 @@ class UploadState(str, Enum):
     FAILED = "failed"
 
 
-class UploadCancelledError(RuntimeError):
-    def __init__(self, message: str = "Upload cancelled"):
-        super().__init__(message)
-        self.code = "UPLOAD_CANCELLED"
-        self.status_code = 409
-
-
 @dataclass
-class UploadSession:
+class UploadCancellation:
+    """In-memory cancellation state for one upload session.
+
+    Tracks active writers so temp files are only removed once the last writer
+    stops, and the admission tickets of in-flight requests so cancelling can
+    flag them. Capacity itself is always released by the request that holds
+    the ticket, which keeps release exactly-once.
+    """
+
     id: str
     session_dir: Path
     state: UploadState = UploadState.QUEUED
     cancel_event: threading.Event = field(default_factory=threading.Event)
-    admission_ticket_id: Optional[str] = None
-    queued_admission_ticket_id: Optional[str] = None
+    admission_ticket_ids: set = field(default_factory=set)
     cleanup_done: bool = False
+    on_cleanup: Optional[Callable[[], None]] = field(default=None, repr=False)
     _active_writers: int = field(default=0, repr=False)
     _lock: threading.RLock = field(default_factory=threading.RLock, repr=False)
 
@@ -267,15 +252,6 @@ class UploadSession:
     def active_writers(self) -> int:
         with self._lock:
             return self._active_writers
-
-    def attach_admission(self, ticket_id: Optional[str]) -> None:
-        with self._lock:
-            self.admission_ticket_id = ticket_id
-
-    def attach_queued_admission(self, ticket_id: Optional[str]) -> None:
-        with self._lock:
-            self.queued_admission_ticket_id = ticket_id
-            self.admission_ticket_id = ticket_id
 
     def mark_receiving(self) -> None:
         with self._lock:
@@ -289,7 +265,8 @@ class UploadSession:
 
     def complete(self) -> None:
         with self._lock:
-            self.state = UploadState.COMPLETED
+            if self.state is not UploadState.CANCELLED:
+                self.state = UploadState.COMPLETED
 
     def fail(self) -> None:
         with self._lock:
@@ -297,26 +274,30 @@ class UploadSession:
                 self.state = UploadState.FAILED
 
     @contextmanager
-    def writer(self) -> Iterator["UploadSession"]:
-        self.check_cancelled()
+    def writer(self, admission_ticket_id: Optional[str] = None) -> Iterator["UploadCancellation"]:
         with self._lock:
-            if self.state is UploadState.CANCELLED:
-                raise UploadCancelledError()
+            self.check_cancelled()
             self._active_writers += 1
+            if admission_ticket_id is not None:
+                self.admission_ticket_ids.add(admission_ticket_id)
             self.mark_receiving()
+        # On-disk marker lets out-of-process retention sweeps see this writer.
+        marker = _create_writer_marker(self.session_dir)
         try:
             yield self
         finally:
+            if marker is not None:
+                marker.unlink(missing_ok=True)
             cleanup = False
             with self._lock:
                 self._active_writers -= 1
+                self.admission_ticket_ids.discard(admission_ticket_id)
                 if self._active_writers == 0 and self.state is UploadState.CANCELLED:
                     cleanup = True
             if cleanup:
                 self._cleanup()
 
     def cancel(self) -> bool:
-        cleanup = False
         with self._lock:
             if self.state not in (
                 UploadState.QUEUED,
@@ -331,6 +312,16 @@ class UploadSession:
             self._cleanup()
         return True
 
+    def expire(self) -> bool:
+        """Expire and delete the session unless a writer is active (then skip)."""
+        with self._lock:
+            if self._active_writers > 0:
+                return False
+            self.state = UploadState.CANCELLED
+            self.cancel_event.set()
+        self._cleanup()
+        return True
+
     def check_cancelled(self) -> None:
         if self.cancel_event.is_set() or self.state is UploadState.CANCELLED:
             raise UploadCancelledError()
@@ -341,20 +332,33 @@ class UploadSession:
                 return
             self.cleanup_done = True
         shutil.rmtree(self.session_dir, ignore_errors=True)
+        if self.on_cleanup is not None:
+            self.on_cleanup()
 
 
 class UploadSessionRegistry:
+    """Session-id -> UploadCancellation map; owned by ResumableUploadSessionStore."""
+
     def __init__(self) -> None:
-        self._sessions: dict[str, UploadSession] = {}
+        self._sessions: dict[str, UploadCancellation] = {}
         self._lock = threading.Lock()
 
-    def create(self, session_id: str, session_dir: Union[str, Path]) -> UploadSession:
-        session = UploadSession(id=session_id, session_dir=Path(session_dir))
+    def create(self, session_id: str, session_dir: Union[str, Path]) -> UploadCancellation:
+        session = UploadCancellation(id=session_id, session_dir=Path(session_dir))
         with self._lock:
             self._sessions[session_id] = session
         return session
 
-    def get(self, session_id: str) -> Optional[UploadSession]:
+    def get_or_create(self, session_id: str, session_dir: Union[str, Path]) -> UploadCancellation:
+        # Sessions persisted before a restart have no in-memory handle yet.
+        with self._lock:
+            session = self._sessions.get(session_id)
+            if session is None:
+                session = UploadCancellation(id=session_id, session_dir=Path(session_dir))
+                self._sessions[session_id] = session
+            return session
+
+    def get(self, session_id: str) -> Optional[UploadCancellation]:
         with self._lock:
             return self._sessions.get(session_id)
 
@@ -362,24 +366,20 @@ class UploadSessionRegistry:
         session = self.get(session_id)
         if session is None:
             return None
+        with session._lock:
+            ticket_ids = list(session.admission_ticket_ids)
         cancelled = session.cancel()
         if cancelled and admission_controller is not None:
-            ticket_ids = [
-                session.admission_ticket_id,
-                session.queued_admission_ticket_id,
-            ]
-            for ticket_id in dict.fromkeys(ticket_ids):
-                if ticket_id is None:
-                    continue
-                ticket = admission_controller.get_ticket(ticket_id)
+            # Only flag the tickets: the request holding each ticket releases it
+            # in its own finally block, so capacity is freed exactly once.
+            for ticket_id in ticket_ids:
                 admission_controller.cancel(ticket_id)
-                if ticket is not None and ticket.queued:
-                    admission_controller.release_ticket(ticket_id)
         return cancelled
 
-    def remove(self, session_id: str) -> None:
+    def remove(self, session_id: str, session: Optional[UploadCancellation] = None) -> None:
         with self._lock:
-            self._sessions.pop(session_id, None)
+            if session is None or self._sessions.get(session_id) is session:
+                self._sessions.pop(session_id, None)
 
 
 def hash_stream_to_path(
@@ -389,7 +389,10 @@ def hash_stream_to_path(
     chunk_size: int | None = None,
     max_size: int | None = None,
     temp_dir: str | Path | None = None,
-    cancellation: UploadSession | None = None,
+    expected_size: int | None = None,
+    progress: Optional[UploadHashingProgress] = None,
+    progress_callback: Optional[Callable[[Dict[str, Any]], None]] = None,
+    cancellation: UploadCancellation | None = None,
 ) -> Tuple[str, int]:
     """Copy *source* to *destination* in bounded chunks while hashing SHA-256.
 
@@ -421,7 +424,13 @@ def hash_stream_to_path(
             while True:
                 if cancellation is not None:
                     cancellation.check_cancelled()
-                chunk = source.read(bounded)
+                try:
+                    chunk = source.read(bounded)
+                except _DISCONNECT_EXCEPTIONS as exc:
+                    raise PrematureUploadTerminationError(
+                        bytes_received=bytes_written,
+                        expected_bytes=expected,
+                    ) from exc
                 if not chunk:
                     break
                 if limit is not None and bytes_written + len(chunk) > limit:
@@ -429,6 +438,10 @@ def hash_stream_to_path(
                 tmp_file.write(chunk)
                 hasher.update(chunk)
                 bytes_written += len(chunk)
+                if tracker is not None:
+                    snapshot = tracker.record_chunk(len(chunk))
+                    if progress_callback is not None:
+                        progress_callback(snapshot)
             if expected is not None and bytes_written < expected:
                 raise PrematureUploadTerminationError(
                     bytes_received=bytes_written,
@@ -468,7 +481,9 @@ def hash_paths_concat(
     *,
     chunk_size: int | None = None,
     max_size: int | None = None,
-    cancellation: UploadSession | None = None,
+    progress: Optional[UploadHashingProgress] = None,
+    progress_callback: Optional[Callable[[Dict[str, Any]], None]] = None,
+    cancellation: UploadCancellation | None = None,
 ) -> Tuple[str, int]:
     """Concatenate *paths* into *destination* with bounded-chunk SHA-256 hashing."""
     bounded = resolve_chunk_bytes(chunk_size)
@@ -559,7 +574,8 @@ class StreamingFileStorage(FileStorage):
         max_size: int | None = None,
         chunk_size: int | None = None,
         temp_dir: str | Path | None = None,
-        cancellation: UploadSession | None = None,
+        expected_size: int | None = None,
+        cancellation: UploadCancellation | None = None,
     ):
         super().__init__(stream, filename, content_type=content_type)
         self._max_size = max_size
@@ -619,6 +635,9 @@ class StreamingFileStorage(FileStorage):
             chunk_size=self._chunk_size,
             max_size=self._max_size,
             temp_dir=self._temp_dir,
+            expected_size=self._expected_size,
+            progress=self._progress,
+            progress_callback=progress_callback,
             cancellation=self._cancellation,
         )
         self._bytes_written = written
@@ -636,7 +655,7 @@ class StreamingFileStorage(FileStorage):
 
 def create_streaming_file_storage(
     field_storage: FileStorage,
-    cancellation: UploadSession | None = None,
+    cancellation: UploadCancellation | None = None,
 ) -> StreamingFileStorage:
     """Wrap a Werkzeug ``FileStorage`` with bounded-chunk streaming hashing."""
     config = _upload_config()
@@ -656,342 +675,6 @@ def create_streaming_file_storage(
         temp_dir=temp_dir,
         cancellation=cancellation,
     )
-
-
-# ---------------------------------------------------------------------------
-# Upload session lifecycle & operator retention preview
-# ---------------------------------------------------------------------------
-
-SESSION_PREFIX = "harpocrates-session-"
-DEFAULT_SESSION_TTL_SECONDS = 3600  # 1 hour
-DEFAULT_RETENTION_PREVIEW_LIMIT = 500  # bounded scan ceiling
-
-
-@dataclass(frozen=True)
-class SessionRetentionPreview:
-    """Operator preview of expired upload sessions and bounded reclaimable storage."""
-
-    expired_sessions: list[dict[str, Any]]
-    expired_count: int
-    reclaimable_bytes: int
-    active_skipped_count: int
-    active_skipped_bytes: int
-    total_scanned: int
-    ttl_seconds: float
-    limit: int
-
-
-def resolve_session_ttl(explicit: int | float | None = None) -> float:
-    """Resolve upload session TTL in seconds from explicit, Flask g, config, or default."""
-    if explicit is not None:
-        try:
-            val = float(explicit)
-            if val >= 0:
-                return val
-        except (TypeError, ValueError):
-            pass
-    config = _upload_config()
-    if config is not None:
-        val = getattr(config, "upload_session_ttl_seconds", None)
-        if val is not None:
-            try:
-                parsed = float(val)
-                if parsed >= 0:
-                    return parsed
-            except (TypeError, ValueError):
-                pass
-    try:
-        from config import load_config
-
-        cfg = load_config()
-        val = getattr(cfg, "upload_session_ttl_seconds", None)
-        if val is not None:
-            return max(0.0, float(val))
-    except Exception:
-        pass
-    raw = os.getenv("UPLOAD_SESSION_TTL_SECONDS") or os.getenv("HARPOCRATES_UPLOAD_SESSION_TTL_SECONDS")
-    if raw is not None:
-        try:
-            parsed = float(raw)
-            if parsed >= 0:
-                return parsed
-        except (TypeError, ValueError):
-            pass
-    return float(DEFAULT_SESSION_TTL_SECONDS)
-
-
-def get_session_dir(
-    session_id: str,
-    temp_dir: str | Path | None = None,
-) -> Path:
-    """Return the filesystem directory path for an upload session."""
-    base = resolve_temp_dir(temp_dir) or tempfile.gettempdir()
-    return Path(base) / f"{SESSION_PREFIX}{session_id}"
-
-
-def init_session_dir(
-    session_id: str,
-    temp_dir: str | Path | None = None,
-) -> Path:
-    """Create a session directory and record creation metadata."""
-    session_dir = get_session_dir(session_id, temp_dir=temp_dir)
-    session_dir.mkdir(parents=True, exist_ok=True)
-    meta_path = session_dir / ".session_meta"
-    now_ts = time.time()
-    if not meta_path.exists():
-        try:
-            meta_path.write_text(
-                json.dumps({
-                    "session_id": session_id,
-                    "created_at": now_ts,
-                    "updated_at": now_ts,
-                }),
-                encoding="utf-8",
-            )
-        except OSError:
-            pass
-    return session_dir
-
-
-def touch_session(session_dir: Path | str) -> None:
-    """Update session activity timestamp on chunk upload or touch."""
-    s_dir = Path(session_dir)
-    meta_path = s_dir / ".session_meta"
-    now_ts = time.time()
-    try:
-        if meta_path.exists():
-            data = json.loads(meta_path.read_text(encoding="utf-8"))
-            data["updated_at"] = now_ts
-            meta_path.write_text(json.dumps(data), encoding="utf-8")
-        else:
-            session_id = s_dir.name
-            if session_id.startswith(SESSION_PREFIX):
-                session_id = session_id[len(SESSION_PREFIX):]
-            meta_path.write_text(
-                json.dumps({
-                    "session_id": session_id,
-                    "created_at": now_ts,
-                    "updated_at": now_ts,
-                }),
-                encoding="utf-8",
-            )
-        os.utime(str(s_dir), (now_ts, now_ts))
-    except (OSError, json.JSONDecodeError):
-        pass
-
-
-def get_session_info(
-    session_dir: Path | str,
-    now: float | None = None,
-) -> dict[str, Any]:
-    """Inspect an upload session directory and compute its age, chunk count, and bytes.
-
-    Bounded calculation: sums file stat sizes without buffering file contents.
-    """
-    s_dir = Path(session_dir)
-    if now is None:
-        now = time.time()
-    session_id = s_dir.name
-    if session_id.startswith(SESSION_PREFIX):
-        session_id = session_id[len(SESSION_PREFIX):]
-
-    meta_path = s_dir / ".session_meta"
-    created_at: float | None = None
-    updated_at: float | None = None
-    if meta_path.exists():
-        try:
-            data = json.loads(meta_path.read_text(encoding="utf-8"))
-            created_at = float(data.get("created_at", 0))
-            updated_at = float(data.get("updated_at", created_at))
-        except Exception:
-            pass
-
-    try:
-        stat = s_dir.stat()
-        file_ts = stat.st_mtime
-        if created_at is None or created_at <= 0:
-            created_at = min(file_ts, stat.st_ctime) if stat.st_ctime > 0 else file_ts
-        if updated_at is None or updated_at <= 0:
-            updated_at = file_ts
-    except OSError:
-        if created_at is None:
-            created_at = now
-        if updated_at is None:
-            updated_at = now
-
-    chunk_count = 0
-    reclaimable_bytes = 0
-    try:
-        for entry in s_dir.iterdir():
-            try:
-                if entry.is_file():
-                    reclaimable_bytes += entry.stat().st_size
-                    if entry.name.startswith("chunk-"):
-                        chunk_count += 1
-            except OSError:
-                pass
-    except OSError:
-        pass
-
-    age_seconds = max(0.0, now - created_at)
-    idle_seconds = max(0.0, now - updated_at)
-
-    return {
-        "session_id": session_id,
-        "path": str(s_dir),
-        "created_at": created_at,
-        "updated_at": updated_at,
-        "age_seconds": round(age_seconds, 2),
-        "idle_seconds": round(idle_seconds, 2),
-        "chunk_count": chunk_count,
-        "reclaimable_bytes": reclaimable_bytes,
-    }
-
-
-def is_session_expired(
-    session_dir: Path | str,
-    ttl_seconds: float | None = None,
-    now: float | None = None,
-) -> bool:
-    """Return whether an upload session has exceeded its TTL."""
-    ttl = resolve_session_ttl(ttl_seconds)
-    if ttl <= 0:
-        return False
-    info = get_session_info(session_dir, now=now)
-    return info["age_seconds"] >= ttl
-
-
-def _extract_active_sessions(
-    active_sessions: Iterable[str] | Any | None,
-) -> set[str]:
-    """Extract set of active session IDs from an AdmissionController, set, or iterable."""
-    if active_sessions is None:
-        return set()
-    if hasattr(active_sessions, "get_active_sessions"):
-        return active_sessions.get_active_sessions()
-    if isinstance(active_sessions, (set, list, tuple)):
-        return set(active_sessions)
-    return set()
-
-
-def preview_upload_session_retention(
-    *,
-    temp_dir: str | Path | None = None,
-    ttl_seconds: int | float | None = None,
-    now: datetime | float | None = None,
-    active_sessions: Iterable[str] | Any | None = None,
-    limit: int | None = DEFAULT_RETENTION_PREVIEW_LIMIT,
-) -> SessionRetentionPreview:
-    """List expired sessions and bounded reclaimable storage.
-
-    Avoids deleting or marking chunks referenced by active workers as reclaimable.
-    Scans are bounded by *limit* to prevent unbounded memory allocation.
-    """
-    if now is None:
-        now_ts = time.time()
-    elif hasattr(now, "timestamp"):
-        now_ts = now.timestamp()
-    else:
-        now_ts = float(now)
-
-    ttl = resolve_session_ttl(ttl_seconds)
-    clamped_limit = max(1, min(limit or DEFAULT_RETENTION_PREVIEW_LIMIT, 5000))
-    active_set = _extract_active_sessions(active_sessions)
-
-    base = Path(resolve_temp_dir(temp_dir) or tempfile.gettempdir())
-    expired_sessions: list[dict[str, Any]] = []
-    reclaimable_bytes = 0
-    active_skipped_count = 0
-    active_skipped_bytes = 0
-    total_scanned = 0
-
-    if base.exists():
-        session_dirs = []
-        try:
-            for entry in base.iterdir():
-                if entry.is_dir() and entry.name.startswith(SESSION_PREFIX):
-                    session_dirs.append(entry)
-        except OSError:
-            pass
-
-        # Sort by directory name for deterministic evaluation
-        session_dirs.sort(key=lambda d: d.name)
-
-        for s_dir in session_dirs:
-            if total_scanned >= clamped_limit:
-                break
-            total_scanned += 1
-
-            info = get_session_info(s_dir, now=now_ts)
-            session_id = info["session_id"]
-            is_expired = (ttl > 0 and info["age_seconds"] >= ttl)
-
-            if is_expired:
-                # Avoid deleting chunks referenced by active workers
-                if session_id in active_set:
-                    active_skipped_count += 1
-                    active_skipped_bytes += info["reclaimable_bytes"]
-                else:
-                    expired_sessions.append(info)
-                    reclaimable_bytes += info["reclaimable_bytes"]
-
-    return SessionRetentionPreview(
-        expired_sessions=expired_sessions,
-        expired_count=len(expired_sessions),
-        reclaimable_bytes=reclaimable_bytes,
-        active_skipped_count=active_skipped_count,
-        active_skipped_bytes=active_skipped_bytes,
-        total_scanned=total_scanned,
-        ttl_seconds=ttl,
-        limit=clamped_limit,
-    )
-
-
-def purge_expired_upload_sessions(
-    *,
-    temp_dir: str | Path | None = None,
-    ttl_seconds: int | float | None = None,
-    now: datetime | float | None = None,
-    active_sessions: Iterable[str] | Any | None = None,
-    limit: int | None = DEFAULT_RETENTION_PREVIEW_LIMIT,
-    dry_run: bool = False,
-) -> tuple[int, int, int]:
-    """Purge expired upload sessions and return (purged_count, reclaimed_bytes, active_skipped_count).
-
-    Chunks referenced by active workers are NEVER deleted.
-    """
-    preview = preview_upload_session_retention(
-        temp_dir=temp_dir,
-        ttl_seconds=ttl_seconds,
-        now=now,
-        active_sessions=active_sessions,
-        limit=limit,
-    )
-
-    if dry_run:
-        return preview.expired_count, preview.reclaimable_bytes, preview.active_skipped_count
-
-    purged_count = 0
-    reclaimed_bytes = 0
-
-    for sess in preview.expired_sessions:
-        session_id = sess["session_id"]
-        # Double check if session became active concurrently before deleting
-        if active_sessions is not None:
-            if hasattr(active_sessions, "is_session_active") and active_sessions.is_session_active(session_id):
-                continue
-            if isinstance(active_sessions, (set, list, tuple)) and session_id in active_sessions:
-                continue
-
-        s_path = Path(sess["path"])
-        try:
-            shutil.rmtree(s_path, ignore_errors=True)
-            purged_count += 1
-            reclaimed_bytes += sess["reclaimable_bytes"]
-        except OSError:
-            pass
-
-    return purged_count, reclaimed_bytes, preview.active_skipped_count
 
 
 # ---------------------------------------------------------------------------
@@ -1031,9 +714,38 @@ class SessionStateError(UploadSessionError):
         super().__init__(message, code=code, status_code=status_code)
 
 
+class UploadCancelledError(UploadSessionError):
+    def __init__(self, message: str = "upload cancelled"):
+        super().__init__(message, code="UPLOAD_CANCELLED", status_code=409)
+
+
+class SessionExpiredError(UploadSessionError):
+    def __init__(self, message: str = "upload session has expired"):
+        super().__init__(message, code=GONE, status_code=410)
+
+
 class ContentHashMismatchError(UploadSessionError):
     def __init__(self, message: str = "content hash verification failed"):
         super().__init__(message, code="CONTENT_HASH_MISMATCH", status_code=422)
+
+
+class PrematureUploadTerminationError(UploadSessionError):
+    """Raised when an upload stream disconnects or ends before completion."""
+
+    def __init__(
+        self,
+        message: str = "upload terminated prematurely before completion",
+        *,
+        bytes_received: int = 0,
+        expected_bytes: int | None = None,
+    ):
+        super().__init__(
+            message,
+            code=UPLOAD_TERMINATED_PREMATURELY,
+            status_code=400,
+        )
+        self.bytes_received = bytes_received
+        self.expected_bytes = expected_bytes
 
 
 def _normalize_sha256(value: str | None) -> str | None:
@@ -1121,7 +833,7 @@ class ChunkProgress:
 
 
 @dataclass
-class ResumableUploadSession:
+class UploadSession:
     """Persisted state for a resumable, encrypted upload session."""
 
     session_id: str
@@ -1212,13 +924,89 @@ class ResumableUploadSessionStore:
         default_chunk_size: int | None = None,
         default_max_size: int | None = None,
         max_chunks: int = DEFAULT_MAX_SESSION_CHUNKS,
+        session_ttl_seconds: float | None = None,
     ):
         self._base_dir = Path(base_dir)
+        self._session_ttl = resolve_session_ttl(session_ttl_seconds)
         self._base_dir.mkdir(parents=True, exist_ok=True)
         self._master_key = _derive_master_key(master_key)
         self._default_chunk_size = resolve_chunk_bytes(default_chunk_size)
         self._default_max_size = default_max_size
         self._max_chunks = max(1, int(max_chunks))
+        # Handles evict themselves once their files are cleaned up (cancel or expiry).
+        self._cancellations = UploadSessionRegistry()
+        _LIVE_STORES.add(self)
+
+    @property
+    def base_dir(self) -> Path:
+        return self._base_dir
+
+    @property
+    def session_ttl_seconds(self) -> float:
+        return self._session_ttl
+
+    def _track(self, handle: UploadCancellation) -> UploadCancellation:
+        if handle.on_cleanup is None:
+            handle.on_cleanup = lambda: self._cancellations.remove(handle.id, handle)
+        return handle
+
+    def cancellation_handle(self, session_id: str) -> UploadCancellation:
+        """Return the in-memory cancellation handle (call only after authenticating)."""
+        session_dir = self._session_dir(session_id)
+        if not session_dir.exists():
+            raise SessionNotFoundError()
+        return self._track(self._cancellations.get_or_create(session_id, session_dir))
+
+    def active_handle(self, session_id: str) -> Optional[UploadCancellation]:
+        return self._cancellations.get(session_id)
+
+    def is_expired(self, session: UploadSession, now: float | None = None) -> bool:
+        if self._session_ttl <= 0:
+            return False
+        created = _parse_timestamp(session.created_at)
+        if created is None:
+            try:
+                created = self._manifest_path(session.session_id).stat().st_mtime
+            except OSError:
+                return False
+        return ((time.time() if now is None else now) - created) >= self._session_ttl
+
+    def expire_session(self, session_id: str) -> bool:
+        """Delete an expired session now; returns False (skipped) while a writer is active.
+
+        Expiry never runs while a writer holds the session, so no admission
+        ticket is attached at that point and nothing needs releasing.
+        """
+        try:
+            session_dir = self._session_dir(session_id)
+        except SessionNotFoundError:
+            return False
+        handle = self._cancellations.get(session_id)
+        if handle is not None:
+            return handle.expire()
+        if _has_active_writer(session_dir, self._session_ttl):
+            return False
+        shutil.rmtree(session_dir, ignore_errors=True)
+        return True
+
+    def cancel_session(
+        self,
+        session_id: str,
+        *,
+        session_token: str | None = None,
+        owner: str | None = None,
+        admission_controller=None,
+    ) -> UploadCancellation:
+        """Cancel an authenticated session; temp files go once the last writer stops."""
+        self.authenticate_session(session_id, session_token=session_token, owner=owner)
+        handle = self.cancellation_handle(session_id)
+        if not self._cancellations.cancel(session_id, admission_controller):
+            raise SessionStateError(
+                "upload session cannot be cancelled",
+                code="UPLOAD_NOT_CANCELLABLE",
+                status_code=409,
+            )
+        return handle
 
     def _session_dir(self, session_id: str) -> Path:
         if not isinstance(session_id, str) or not _SESSION_ID_RE.match(session_id):
@@ -1257,7 +1045,7 @@ class ResumableUploadSessionStore:
         encoded = json.dumps(session.to_manifest(), separators=(",", ":"), sort_keys=True).encode("utf-8")
         _atomic_write_bytes(self._manifest_path(session.session_id), encoded)
 
-    def _load_manifest(self, session_id: str) -> ResumableUploadSession:
+    def _load_manifest(self, session_id: str) -> UploadSession:
         manifest_path = self._manifest_path(session_id)
         if not manifest_path.exists():
             raise SessionNotFoundError()
@@ -1307,7 +1095,7 @@ class ResumableUploadSessionStore:
             session_token = secrets.token_urlsafe(32)
             token_digest = _token_digest(session_token)
 
-        session = ResumableUploadSession(
+        session = UploadSession(
             session_id=session_id,
             owner=norm_owner,
             owner_tier=owner_tier.strip() if isinstance(owner_tier, str) and owner_tier.strip() else None,
@@ -1321,6 +1109,7 @@ class ResumableUploadSessionStore:
             max_chunks=self._max_chunks,
         )
         self._save_manifest(session)
+        self._track(self._cancellations.create(session_id, session_dir))
         return session, session_token
 
     def authenticate_session(
@@ -1329,7 +1118,7 @@ class ResumableUploadSessionStore:
         *,
         session_token: str | None = None,
         owner: str | None = None,
-    ) -> ResumableUploadSession:
+    ) -> UploadSession:
         """Load *session_id* and enforce explicit ownership & bearer token auth."""
         session = self._load_manifest(session_id)
         if session.owner is not None or session.token_digest is not None:
@@ -1342,6 +1131,10 @@ class ResumableUploadSessionStore:
                 norm_owner = _normalize_owner(owner)
                 if norm_owner is None or session.owner is None or not hmac.compare_digest(norm_owner, session.owner):
                     raise SessionAuthError("session owner mismatch", code="SESSION_OWNER_MISMATCH", status_code=403)
+        # Expiry is checked after auth so unauthenticated callers learn nothing.
+        if self.is_expired(session):
+            self.expire_session(session_id)
+            raise SessionExpiredError()
         return session
 
     def get_progress(
@@ -1366,6 +1159,27 @@ class ResumableUploadSessionStore:
             "expectedSize": session.expected_size,
         }
 
+    def bind_declared_size(
+        self,
+        session_id: str,
+        declared_size: int,
+        *,
+        session_token: str | None = None,
+        owner: str | None = None,
+    ) -> int:
+        """Bind a client-declared total size to the session on first use; return the bound size."""
+        session = self.authenticate_session(session_id, session_token=session_token, owner=owner)
+        if session.expected_size is None:
+            if declared_size < 0:
+                raise UploadSessionError("declared size must be non-negative", code="INVALID_EXPECTED_SIZE", status_code=400)
+            session.expected_size = int(declared_size)
+            self._save_manifest(session)
+        return session.expected_size
+
+    def declared_size(self, session_id: str) -> int | None:
+        """Return the session's bound expected size (call only after authenticating)."""
+        return self._load_manifest(session_id).expected_size
+
     def write_chunk(
         self,
         session_id: str,
@@ -1375,6 +1189,8 @@ class ResumableUploadSessionStore:
         session_token: str | None = None,
         owner: str | None = None,
         chunk_sha256: str | None = None,
+        expected_size: int | None = None,
+        admission_ticket_id: str | None = None,
     ) -> Tuple[ChunkProgress, int]:
         """Read, hash, encrypt, and atomically persist a single bounded chunk.
 
@@ -1386,47 +1202,64 @@ class ResumableUploadSessionStore:
         if chunk_index < 0 or chunk_index >= session.max_chunks:
             raise UploadSessionError("chunk_index is out of bounds", code="INVALID_CHUNK_INDEX", status_code=400)
 
-        expected_chunk_hash = _normalize_sha256(chunk_sha256)
-        previous_bytes = session.chunks[chunk_index].bytes_written if chunk_index in session.chunks else 0
-        other_bytes = session.total_bytes - previous_bytes
+        handle = self.cancellation_handle(session_id)
+        with handle.writer(admission_ticket_id):
+            expected_chunk_hash = _normalize_sha256(chunk_sha256)
+            expected = max(0, int(expected_size)) if expected_size is not None else None
+            previous_bytes = session.chunks[chunk_index].bytes_written if chunk_index in session.chunks else 0
+            other_bytes = session.total_bytes - previous_bytes
 
-        bounded = session.chunk_size
-        hasher = hashlib.sha256()
-        buffer = bytearray()
-        bytes_read = 0
+            bounded = session.chunk_size
+            hasher = hashlib.sha256()
+            buffer = bytearray()
+            bytes_read = 0
 
-        while True:
-            piece = source.read(bounded)
-            if not piece:
-                break
-            bytes_read += len(piece)
-            if session.max_size is not None and (other_bytes + bytes_read) > session.max_size:
-                raise RequestEntityTooLarge("Upload exceeds size limit")
-            hasher.update(piece)
-            buffer.extend(piece)
+            while True:
+                handle.check_cancelled()
+                try:
+                    piece = source.read(bounded)
+                except _DISCONNECT_EXCEPTIONS as exc:
+                    raise PrematureUploadTerminationError(
+                        bytes_received=bytes_read,
+                        expected_bytes=expected,
+                    ) from exc
+                if not piece:
+                    break
+                bytes_read += len(piece)
+                if session.max_size is not None and (other_bytes + bytes_read) > session.max_size:
+                    raise RequestEntityTooLarge("Upload exceeds size limit")
+                hasher.update(piece)
+                buffer.extend(piece)
 
-        computed_hash = hasher.hexdigest()
-        if expected_chunk_hash is not None and not hmac.compare_digest(computed_hash, expected_chunk_hash):
-            raise ContentHashMismatchError("chunk hash verification failed")
+            if expected is not None and bytes_read < expected:
+                raise PrematureUploadTerminationError(
+                    bytes_received=bytes_read,
+                    expected_bytes=expected,
+                )
 
-        dek = self._unwrap_dek(session)
-        nonce = os.urandom(_NONCE_BYTES)
-        aad = self._chunk_aad(session.session_id, session.owner, chunk_index)
-        ciphertext = AESGCM(dek).encrypt(nonce, bytes(buffer), aad)
+            computed_hash = hasher.hexdigest()
+            if expected_chunk_hash is not None and not hmac.compare_digest(computed_hash, expected_chunk_hash):
+                raise ContentHashMismatchError("chunk hash verification failed")
 
-        _atomic_write_bytes(self._chunk_path(session.session_id, chunk_index), ciphertext)
+            handle.check_cancelled()
+            dek = self._unwrap_dek(session)
+            nonce = os.urandom(_NONCE_BYTES)
+            aad = self._chunk_aad(session.session_id, session.owner, chunk_index)
+            ciphertext = AESGCM(dek).encrypt(nonce, bytes(buffer), aad)
 
-        progress = ChunkProgress(
-            index=chunk_index,
-            bytes_written=bytes_read,
-            sha256=computed_hash,
-            nonce_b64=base64.b64encode(nonce).decode("ascii"),
-            ciphertext_bytes=len(ciphertext),
-        )
-        session.chunks[chunk_index] = progress
-        session.total_bytes = other_bytes + bytes_read
-        self._save_manifest(session)
-        return progress, session.total_bytes
+            _atomic_write_bytes(self._chunk_path(session.session_id, chunk_index), ciphertext)
+
+            progress = ChunkProgress(
+                index=chunk_index,
+                bytes_written=bytes_read,
+                sha256=computed_hash,
+                nonce_b64=base64.b64encode(nonce).decode("ascii"),
+                ciphertext_bytes=len(ciphertext),
+            )
+            session.chunks[chunk_index] = progress
+            session.total_bytes = other_bytes + bytes_read
+            self._save_manifest(session)
+            return progress, session.total_bytes
 
     def assemble_and_verify(
         self,
@@ -1458,63 +1291,67 @@ class ResumableUploadSessionStore:
                 raise ContentHashMismatchError("commit hash does not match session expected hash")
         effective_expected_hash = commit_expected_hash or session.expected_sha256
 
-        dek = self._unwrap_dek(session)
-        aesgcm = AESGCM(dek)
-        dest = Path(destination)
-        dest.parent.mkdir(parents=True, exist_ok=True)
+        handle = self.cancellation_handle(session_id)
+        with handle.writer():
+            handle.mark_committing()
+            dek = self._unwrap_dek(session)
+            aesgcm = AESGCM(dek)
+            dest = Path(destination)
+            dest.parent.mkdir(parents=True, exist_ok=True)
 
-        final_hasher = hashlib.sha256()
-        total_written = 0
-        tmp_path: Optional[Path] = None
+            final_hasher = hashlib.sha256()
+            total_written = 0
+            tmp_path: Optional[Path] = None
 
-        try:
-            fd, tmp_name = tempfile.mkstemp(prefix="harpocrates-assemble-", dir=str(dest.parent))
-            tmp_path = Path(tmp_name)
-            with os.fdopen(fd, "wb") as out:
-                for idx in indices:
-                    chunk_meta = session.chunks[idx]
-                    chunk_file = self._chunk_path(session.session_id, idx)
-                    if not chunk_file.exists():
-                        raise SessionStateError("persisted chunk file is missing", code="SESSION_INCOMPLETE", status_code=400)
-                    ciphertext = chunk_file.read_bytes()
-                    nonce = base64.b64decode(chunk_meta.nonce_b64)
-                    aad = self._chunk_aad(session.session_id, session.owner, idx)
+            try:
+                fd, tmp_name = tempfile.mkstemp(prefix="harpocrates-assemble-", dir=str(dest.parent))
+                tmp_path = Path(tmp_name)
+                with os.fdopen(fd, "wb") as out:
+                    for idx in indices:
+                        handle.check_cancelled()
+                        chunk_meta = session.chunks[idx]
+                        chunk_file = self._chunk_path(session.session_id, idx)
+                        if not chunk_file.exists():
+                            raise SessionStateError("persisted chunk file is missing", code="SESSION_INCOMPLETE", status_code=400)
+                        ciphertext = chunk_file.read_bytes()
+                        nonce = base64.b64decode(chunk_meta.nonce_b64)
+                        aad = self._chunk_aad(session.session_id, session.owner, idx)
+                        try:
+                            plaintext = aesgcm.decrypt(nonce, ciphertext, aad)
+                        except InvalidTag as exc:
+                            raise ContentHashMismatchError("chunk integrity verification failed") from exc
+
+                        chunk_digest = hashlib.sha256(plaintext).hexdigest()
+                        if not hmac.compare_digest(chunk_digest, chunk_meta.sha256):
+                            raise ContentHashMismatchError("chunk digest mismatch during assembly")
+
+                        if session.max_size is not None and (total_written + len(plaintext)) > session.max_size:
+                            raise RequestEntityTooLarge("Upload exceeds size limit")
+
+                        out.write(plaintext)
+                        final_hasher.update(plaintext)
+                        total_written += len(plaintext)
+                    out.flush()
+                    os.fsync(out.fileno())
+
+                final_digest = final_hasher.hexdigest()
+                if session.expected_size is not None and total_written != session.expected_size:
+                    raise ContentHashMismatchError("assembled size does not match expected size")
+                if effective_expected_hash is not None and not hmac.compare_digest(final_digest, effective_expected_hash):
+                    raise ContentHashMismatchError("final content hash does not match expected digest")
+
+                shutil.move(str(tmp_path), str(dest))
+                tmp_path = None
+                return session, final_digest, total_written
+            except Exception:
+                if tmp_path is not None and tmp_path.exists():
+                    tmp_path.unlink(missing_ok=True)
+                if dest.exists():
                     try:
-                        plaintext = aesgcm.decrypt(nonce, ciphertext, aad)
-                    except InvalidTag as exc:
-                        raise ContentHashMismatchError("chunk integrity verification failed") from exc
-
-                    chunk_digest = hashlib.sha256(plaintext).hexdigest()
-                    if not hmac.compare_digest(chunk_digest, chunk_meta.sha256):
-                        raise ContentHashMismatchError("chunk digest mismatch during assembly")
-
-                    if session.max_size is not None and (total_written + len(plaintext)) > session.max_size:
-                        raise RequestEntityTooLarge("Upload exceeds size limit")
-
-                    out.write(plaintext)
-                    final_hasher.update(plaintext)
-                    total_written += len(plaintext)
-                out.flush()
-                os.fsync(out.fileno())
-
-            final_digest = final_hasher.hexdigest()
-            if session.expected_size is not None and total_written != session.expected_size:
-                raise ContentHashMismatchError("assembled size does not match expected size")
-            if effective_expected_hash is not None and not hmac.compare_digest(final_digest, effective_expected_hash):
-                raise ContentHashMismatchError("final content hash does not match expected digest")
-
-            shutil.move(str(tmp_path), str(dest))
-            tmp_path = None
-            return session, final_digest, total_written
-        except Exception:
-            if tmp_path is not None and tmp_path.exists():
-                tmp_path.unlink(missing_ok=True)
-            if dest.exists():
-                try:
-                    dest.unlink()
-                except OSError:
-                    pass
-            raise
+                        dest.unlink()
+                    except OSError:
+                        pass
+                raise
 
     def cleanup_session(self, session_id: str) -> None:
         """Remove a session directory and all encrypted chunk files."""
@@ -1522,4 +1359,587 @@ class ResumableUploadSessionStore:
             session_dir = self._session_dir(session_id)
         except SessionNotFoundError:
             return
+        handle = self._cancellations.get(session_id)
+        if handle is not None:
+            handle.complete()
+            self._cancellations.remove(session_id)
         shutil.rmtree(session_dir, ignore_errors=True)
+
+
+# ---------------------------------------------------------------------------
+# Offline upload integrity reporting for failed sessions
+# ---------------------------------------------------------------------------
+
+INTEGRITY_REPORT_SCHEMA_VERSION = 1
+
+DIGEST_STATUS_MATCHED = "matched"
+DIGEST_STATUS_MISMATCH = "mismatch"
+DIGEST_STATUS_UNVERIFIED = "unverified"
+DIGEST_STATUS_UNAVAILABLE = "unavailable"
+
+BYTE_COUNT_STATUS_MATCHED = "matched"
+BYTE_COUNT_STATUS_UNDERFLOW = "underflow"
+BYTE_COUNT_STATUS_OVERFLOW = "overflow"
+BYTE_COUNT_STATUS_UNKNOWN = "unknown"
+
+_SAFE_SESSION_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
+_CHUNK_FILE_RE = re.compile(r"^chunk-(\d+)$")
+
+
+def _normalize_digest(digest: Optional[str]) -> Optional[str]:
+    if digest is None:
+        return None
+    normalized = digest.strip().lower()
+    return normalized or None
+
+
+def _sanitize_session_id(session_id: Optional[str]) -> Optional[str]:
+    """Return *session_id* only if it is an opaque identifier, never a path."""
+    if session_id is None:
+        return None
+    candidate = session_id.strip()
+    if not candidate or ".." in candidate or not _SAFE_SESSION_ID_RE.match(candidate):
+        return None
+    return candidate
+
+
+def _classify_digest_status(
+    expected_digest: Optional[str],
+    observed_digest: Optional[str],
+) -> str:
+    if observed_digest is None:
+        return DIGEST_STATUS_UNAVAILABLE
+    if expected_digest is None:
+        return DIGEST_STATUS_UNVERIFIED
+    if observed_digest == expected_digest:
+        return DIGEST_STATUS_MATCHED
+    return DIGEST_STATUS_MISMATCH
+
+
+def _classify_byte_count_status(
+    expected_bytes: Optional[int],
+    observed_bytes: int,
+) -> str:
+    if expected_bytes is None:
+        return BYTE_COUNT_STATUS_UNKNOWN
+    if observed_bytes == expected_bytes:
+        return BYTE_COUNT_STATUS_MATCHED
+    if observed_bytes < expected_bytes:
+        return BYTE_COUNT_STATUS_UNDERFLOW
+    return BYTE_COUNT_STATUS_OVERFLOW
+
+
+@dataclass(frozen=True)
+class ChunkIntegritySummary:
+    """Privacy-safe integrity summary for a single indexed upload chunk.
+
+    Contains only numeric indices, byte counts, and SHA-256 digest metadata —
+    never uploaded media bytes or private filenames.
+    """
+
+    chunk_index: int
+    observed_bytes: int
+    observed_digest: Optional[str]
+    expected_bytes: Optional[int] = None
+    expected_digest: Optional[str] = None
+    byte_count_status: str = BYTE_COUNT_STATUS_UNKNOWN
+    digest_status: str = DIGEST_STATUS_UNVERIFIED
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "chunk_index": self.chunk_index,
+            "expected_bytes": self.expected_bytes,
+            "observed_bytes": self.observed_bytes,
+            "byte_count_status": self.byte_count_status,
+            "expected_digest": self.expected_digest,
+            "observed_digest": self.observed_digest,
+            "digest_status": self.digest_status,
+        }
+
+
+@dataclass(frozen=True)
+class UploadIntegrityReport:
+    """Offline integrity report for a failed (or inspected) upload session.
+
+    Excludes uploaded media bytes, filesystem paths, and private filenames.
+    """
+
+    schema_version: int
+    session_id: Optional[str]
+    status: str
+    failure_reason: Optional[str]
+    expected_bytes: Optional[int]
+    observed_bytes: int
+    byte_count_status: str
+    expected_digest: Optional[str]
+    observed_digest: Optional[str]
+    digest_status: str
+    chunk_count: int
+    missing_chunk_indices: Tuple[int, ...]
+    chunks: Tuple[ChunkIntegritySummary, ...]
+    generated_at: str
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "schema_version": self.schema_version,
+            "session_id": self.session_id,
+            "status": self.status,
+            "failure_reason": self.failure_reason,
+            "expected_bytes": self.expected_bytes,
+            "observed_bytes": self.observed_bytes,
+            "byte_count_status": self.byte_count_status,
+            "expected_digest": self.expected_digest,
+            "observed_digest": self.observed_digest,
+            "digest_status": self.digest_status,
+            "chunk_count": self.chunk_count,
+            "missing_chunk_indices": list(self.missing_chunk_indices),
+            "chunks": [chunk.to_dict() for chunk in self.chunks],
+            "generated_at": self.generated_at,
+        }
+
+    def to_json(self) -> str:
+        return json.dumps(self.to_dict(), sort_keys=True, indent=2)
+
+
+def build_upload_integrity_report(
+    *,
+    session_id: Optional[str] = None,
+    expected_bytes: Optional[int] = None,
+    observed_bytes: int = 0,
+    expected_digest: Optional[str] = None,
+    observed_digest: Optional[str] = None,
+    failure_reason: Optional[str] = None,
+    chunks: Iterable[ChunkIntegritySummary] = (),
+    missing_chunk_indices: Iterable[int] = (),
+    max_bytes: Optional[int] = None,
+) -> UploadIntegrityReport:
+    """Construct a privacy-safe ``UploadIntegrityReport`` from session metrics."""
+    norm_expected_digest = _normalize_digest(expected_digest)
+    norm_observed_digest = _normalize_digest(observed_digest)
+    byte_status = _classify_byte_count_status(expected_bytes, observed_bytes)
+    digest_status = _classify_digest_status(norm_expected_digest, norm_observed_digest)
+
+    chunk_tuple = tuple(chunks)
+    missing_tuple = tuple(sorted(set(missing_chunk_indices)))
+
+    inferred_reason = failure_reason
+    if inferred_reason is None:
+        if max_bytes is not None and max_bytes > 0 and observed_bytes > max_bytes:
+            inferred_reason = "size_limit_exceeded"
+        elif missing_tuple:
+            inferred_reason = "chunk_gap"
+        elif byte_status in (BYTE_COUNT_STATUS_UNDERFLOW, BYTE_COUNT_STATUS_OVERFLOW):
+            inferred_reason = "byte_count_mismatch"
+        elif digest_status == DIGEST_STATUS_MISMATCH:
+            inferred_reason = "digest_mismatch"
+
+    status = "failed" if inferred_reason is not None else "verified"
+
+    return UploadIntegrityReport(
+        schema_version=INTEGRITY_REPORT_SCHEMA_VERSION,
+        session_id=_sanitize_session_id(session_id),
+        status=status,
+        failure_reason=inferred_reason,
+        expected_bytes=expected_bytes,
+        observed_bytes=observed_bytes,
+        byte_count_status=byte_status,
+        expected_digest=norm_expected_digest,
+        observed_digest=norm_observed_digest,
+        digest_status=digest_status,
+        chunk_count=len(chunk_tuple),
+        missing_chunk_indices=missing_tuple,
+        chunks=chunk_tuple,
+        generated_at=datetime.now(timezone.utc).isoformat(),
+    )
+
+
+def inspect_failed_upload_session(
+    session_dir: Union[str, Path],
+    *,
+    session_id: Optional[str] = None,
+    expected_bytes: Optional[int] = None,
+    expected_digest: Optional[str] = None,
+    expected_chunks: Optional[int] = None,
+    chunk_expectations: Optional[
+        Mapping[int, Tuple[Optional[int], Optional[str]]]
+    ] = None,
+    failure_reason: Optional[str] = None,
+    chunk_size: int | None = None,
+    max_size: int | None = None,
+) -> UploadIntegrityReport:
+    """Inspect a session directory offline and produce an ``UploadIntegrityReport``.
+
+    Reads only ``chunk-<N>`` files in bounded chunks while computing SHA-256
+    digests. Any other files in *session_dir* are ignored and their names are
+    never recorded. Uploaded media bytes and filesystem paths are excluded from
+    the returned report.
+    """
+    directory = Path(session_dir)
+    if not directory.exists() or not directory.is_dir():
+        return build_upload_integrity_report(
+            session_id=session_id,
+            expected_bytes=expected_bytes,
+            observed_bytes=0,
+            expected_digest=expected_digest,
+            observed_digest=None,
+            failure_reason=failure_reason or "missing_session",
+            max_bytes=max_size,
+        )
+
+    indexed_files: list[Tuple[int, Path]] = []
+    for entry in directory.iterdir():
+        if not entry.is_file():
+            continue
+        match = _CHUNK_FILE_RE.match(entry.name)
+        if match is not None:
+            indexed_files.append((int(match.group(1)), entry))
+
+    indexed_files.sort(key=lambda item: item[0])
+
+    if not indexed_files:
+        missing_indices: list[int] = (
+            list(range(expected_chunks)) if expected_chunks and expected_chunks > 0 else []
+        )
+        return build_upload_integrity_report(
+            session_id=session_id,
+            expected_bytes=expected_bytes,
+            observed_bytes=0,
+            expected_digest=expected_digest,
+            observed_digest=None,
+            failure_reason=failure_reason or "empty_session",
+            missing_chunk_indices=missing_indices,
+            max_bytes=max_size,
+        )
+
+    bounded = resolve_chunk_bytes(chunk_size)
+    combined_hasher = hashlib.sha256()
+    total_observed_bytes = 0
+    chunk_summaries: list[ChunkIntegritySummary] = []
+
+    present_indices = {idx for idx, _ in indexed_files}
+    upper_bound = max(present_indices) + 1
+    if expected_chunks is not None and expected_chunks > upper_bound:
+        upper_bound = expected_chunks
+    missing_indices = [i for i in range(upper_bound) if i not in present_indices]
+
+    for idx, chunk_path in indexed_files:
+        chunk_hasher = hashlib.sha256()
+        chunk_bytes = 0
+        with chunk_path.open("rb") as handle:
+            while True:
+                data = handle.read(bounded)
+                if not data:
+                    break
+                chunk_hasher.update(data)
+                combined_hasher.update(data)
+                chunk_bytes += len(data)
+
+        total_observed_bytes += chunk_bytes
+        c_expected_bytes: Optional[int] = None
+        c_expected_digest: Optional[str] = None
+        if chunk_expectations and idx in chunk_expectations:
+            c_expected_bytes, c_expected_digest = chunk_expectations[idx]
+        c_norm_expected = _normalize_digest(c_expected_digest)
+        c_observed_digest = chunk_hasher.hexdigest()
+
+        chunk_summaries.append(
+            ChunkIntegritySummary(
+                chunk_index=idx,
+                observed_bytes=chunk_bytes,
+                observed_digest=c_observed_digest,
+                expected_bytes=c_expected_bytes,
+                expected_digest=c_norm_expected,
+                byte_count_status=_classify_byte_count_status(
+                    c_expected_bytes, chunk_bytes
+                ),
+                digest_status=_classify_digest_status(
+                    c_norm_expected, c_observed_digest
+                ),
+            )
+        )
+
+    return build_upload_integrity_report(
+        session_id=session_id,
+        expected_bytes=expected_bytes,
+        observed_bytes=total_observed_bytes,
+        expected_digest=expected_digest,
+        observed_digest=combined_hasher.hexdigest(),
+        failure_reason=failure_reason,
+        chunks=chunk_summaries,
+        missing_chunk_indices=missing_indices,
+        max_bytes=max_size,
+    )
+
+
+def write_upload_integrity_report(
+    report: UploadIntegrityReport,
+    destination: Union[str, Path],
+) -> Path:
+    """Persist an ``UploadIntegrityReport`` as canonical JSON to *destination*."""
+    dest = Path(destination)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    dest.write_text(report.to_json() + "\n", encoding="utf-8")
+    return dest
+
+
+# ---------------------------------------------------------------------------
+# Upload session expiry & operator retention preview
+# ---------------------------------------------------------------------------
+
+SESSION_PREFIX = "harpocrates-session-"
+DEFAULT_SESSION_TTL_SECONDS = 3600
+DEFAULT_RETENTION_PREVIEW_LIMIT = 500
+_MAX_RETENTION_PREVIEW_LIMIT = 5000
+_WRITER_MARKER_PREFIX = ".writer-"
+
+# Stores living in this process, so the in-process retention worker can expire
+# sessions through their cancellation handles instead of behind their backs.
+_LIVE_STORES: "weakref.WeakSet[ResumableUploadSessionStore]" = weakref.WeakSet()
+
+
+@dataclass(frozen=True)
+class SessionRetentionPreview:
+    """Read-only operator preview of expired upload sessions and reclaimable bytes."""
+
+    expired_sessions: list[dict[str, Any]]
+    expired_count: int
+    reclaimable_bytes: int
+    active_skipped_count: int
+    active_skipped_bytes: int
+    total_scanned: int
+    ttl_seconds: float
+    limit: int
+
+
+def resolve_session_ttl(explicit: int | float | None = None) -> float:
+    """Resolve the upload session TTL (seconds; 0 disables expiry)."""
+    candidates = [explicit, getattr(_upload_config(), "upload_session_ttl_seconds", None)]
+    if explicit is None and candidates[1] is None:
+        try:
+            from config import load_config
+
+            candidates.append(getattr(load_config(), "upload_session_ttl_seconds", None))
+        except Exception:
+            pass
+    for value in candidates:
+        try:
+            parsed = float(value)
+        except (TypeError, ValueError):
+            continue
+        if parsed >= 0:
+            return parsed
+    return float(DEFAULT_SESSION_TTL_SECONDS)
+
+
+def _parse_timestamp(value: Any) -> float | None:
+    if isinstance(value, (int, float)):
+        return float(value) if value > 0 else None
+    if isinstance(value, str) and value:
+        try:
+            parsed = datetime.fromisoformat(value)
+        except ValueError:
+            return None
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=timezone.utc)
+        return parsed.timestamp()
+    return None
+
+
+def _create_writer_marker(session_dir: Path) -> Optional[Path]:
+    marker = Path(session_dir) / f"{_WRITER_MARKER_PREFIX}{os.getpid()}-{uuid.uuid4().hex}"
+    try:
+        marker.touch(exist_ok=False)
+    except OSError:
+        return None
+    return marker
+
+
+def _has_active_writer(session_dir: Path, ttl_seconds: float, now: float | None = None) -> bool:
+    """True if a writer marker exists; markers older than the TTL are treated as crashed."""
+    now = time.time() if now is None else now
+    stale_after = ttl_seconds if ttl_seconds > 0 else float(DEFAULT_SESSION_TTL_SECONDS)
+    try:
+        for entry in Path(session_dir).iterdir():
+            if entry.name.startswith(_WRITER_MARKER_PREFIX):
+                try:
+                    if now - entry.stat().st_mtime < stale_after:
+                        return True
+                except OSError:
+                    continue
+    except OSError:
+        pass
+    return False
+
+
+def get_session_info(session_dir: Path | str, now: float | None = None) -> dict[str, Any]:
+    """Summarise a session directory without reading chunk payloads.
+
+    Only timestamps are read from the manifest: owner, token digests and
+    wrapped keys are never returned.
+    """
+    s_dir = Path(session_dir)
+    now = time.time() if now is None else now
+    session_id = s_dir.name[len(SESSION_PREFIX):] if s_dir.name.startswith(SESSION_PREFIX) else s_dir.name
+
+    created_at = updated_at = None
+    try:
+        manifest = json.loads((s_dir / "manifest.json").read_text(encoding="utf-8"))
+        if isinstance(manifest, dict):
+            created_at = _parse_timestamp(manifest.get("created_at"))
+            updated_at = _parse_timestamp(manifest.get("updated_at"))
+    except (OSError, ValueError):
+        pass
+    try:
+        dir_mtime = s_dir.stat().st_mtime
+    except OSError:
+        dir_mtime = now
+    created_at = created_at or dir_mtime
+    updated_at = updated_at or created_at
+
+    chunk_count = 0
+    reclaimable_bytes = 0
+    try:
+        for entry in s_dir.iterdir():
+            try:
+                if entry.is_file():
+                    reclaimable_bytes += entry.stat().st_size
+                    if entry.name.startswith("chunk-"):
+                        chunk_count += 1
+            except OSError:
+                pass
+    except OSError:
+        pass
+
+    return {
+        "session_id": session_id,
+        "created_at": created_at,
+        "updated_at": updated_at,
+        "age_seconds": round(max(0.0, now - created_at), 2),
+        "idle_seconds": round(max(0.0, now - updated_at), 2),
+        "chunk_count": chunk_count,
+        "reclaimable_bytes": reclaimable_bytes,
+    }
+
+
+def is_session_expired(
+    session_dir: Path | str,
+    ttl_seconds: float | None = None,
+    now: float | None = None,
+) -> bool:
+    """Return whether a session directory has outlived the TTL (age since creation)."""
+    ttl = resolve_session_ttl(ttl_seconds)
+    if ttl <= 0:
+        return False
+    return get_session_info(session_dir, now=now)["age_seconds"] >= ttl
+
+
+def _retention_base(temp_dir: str | Path | None, store: Optional["ResumableUploadSessionStore"]) -> Path:
+    if store is not None:
+        return store.base_dir
+    return Path(resolve_temp_dir(temp_dir) or tempfile.gettempdir())
+
+
+def _stores_for(base: Path, store: Optional["ResumableUploadSessionStore"]) -> list:
+    if store is not None:
+        return [store]
+    return [s for s in list(_LIVE_STORES) if s.base_dir == base]
+
+
+def _session_active(s_dir: Path, session_id: str, stores: list, ttl: float, now: float) -> bool:
+    for s in stores:
+        handle = s.active_handle(session_id)
+        if handle is not None and handle.active_writers > 0:
+            return True
+    return _has_active_writer(s_dir, ttl, now=now)
+
+
+def preview_upload_session_retention(
+    *,
+    temp_dir: str | Path | None = None,
+    ttl_seconds: int | float | None = None,
+    now: datetime | float | None = None,
+    store: Optional["ResumableUploadSessionStore"] = None,
+    limit: int | None = DEFAULT_RETENTION_PREVIEW_LIMIT,
+) -> SessionRetentionPreview:
+    """List expired sessions and reclaimable bytes. Read-only; scans at most *limit* dirs."""
+    now_ts = time.time() if now is None else (now.timestamp() if hasattr(now, "timestamp") else float(now))
+    ttl = resolve_session_ttl(ttl_seconds)
+    bounded = max(1, min(int(limit or DEFAULT_RETENTION_PREVIEW_LIMIT), _MAX_RETENTION_PREVIEW_LIMIT))
+    base = _retention_base(temp_dir, store)
+    stores = _stores_for(base, store)
+
+    expired: list[dict[str, Any]] = []
+    reclaimable = skipped = skipped_bytes = scanned = 0
+    try:
+        session_dirs = sorted(
+            (e for e in base.iterdir() if e.name.startswith(SESSION_PREFIX) and e.is_dir()),
+            key=lambda d: d.name,
+        )
+    except OSError:
+        session_dirs = []
+
+    for s_dir in session_dirs[:bounded]:
+        scanned += 1
+        info = get_session_info(s_dir, now=now_ts)
+        if ttl <= 0 or info["age_seconds"] < ttl:
+            continue
+        if _session_active(s_dir, info["session_id"], stores, ttl, now_ts):
+            skipped += 1
+            skipped_bytes += info["reclaimable_bytes"]
+        else:
+            expired.append(info)
+            reclaimable += info["reclaimable_bytes"]
+
+    return SessionRetentionPreview(
+        expired_sessions=expired,
+        expired_count=len(expired),
+        reclaimable_bytes=reclaimable,
+        active_skipped_count=skipped,
+        active_skipped_bytes=skipped_bytes,
+        total_scanned=scanned,
+        ttl_seconds=ttl,
+        limit=bounded,
+    )
+
+
+def purge_expired_upload_sessions(
+    *,
+    temp_dir: str | Path | None = None,
+    ttl_seconds: int | float | None = None,
+    now: datetime | float | None = None,
+    store: Optional["ResumableUploadSessionStore"] = None,
+    limit: int | None = DEFAULT_RETENTION_PREVIEW_LIMIT,
+    dry_run: bool = False,
+) -> tuple[int, int, int]:
+    """Delete expired, idle sessions; returns (purged, reclaimed_bytes, active_skipped).
+
+    Sessions with an active writer are never deleted: in-process stores are
+    asked through their cancellation handle (which also evicts the handle),
+    other processes are detected through writer marker files.
+    """
+    preview = preview_upload_session_retention(
+        temp_dir=temp_dir, ttl_seconds=ttl_seconds, now=now, store=store, limit=limit
+    )
+    if dry_run:
+        return preview.expired_count, preview.reclaimable_bytes, preview.active_skipped_count
+
+    base = _retention_base(temp_dir, store)
+    stores = _stores_for(base, store)
+    purged = reclaimed = 0
+    skipped = preview.active_skipped_count
+    for info in preview.expired_sessions:
+        session_id = info["session_id"]
+        owner_store = next((s for s in stores if s.active_handle(session_id) is not None), None)
+        if owner_store is not None:
+            removed = owner_store.expire_session(session_id)
+        else:
+            s_dir = base / f"{SESSION_PREFIX}{session_id}"
+            removed = not _has_active_writer(s_dir, preview.ttl_seconds)
+            if removed:
+                shutil.rmtree(s_dir, ignore_errors=True)
+        if removed:
+            purged += 1
+            reclaimed += info["reclaimable_bytes"]
+        else:
+            skipped += 1
+    return purged, reclaimed, skipped

@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import base64
+import functools
 import binascii
 import hashlib
+import json
 import logging
 import re
 import os
@@ -450,46 +452,6 @@ def find_lineage_by_actor(actor_address: str, limit: int = 25) -> list[dict[str,
             return [dict(row) for row in cursor.fetchall()]
 
 
-# Process-local proof events used when no database is configured (tests,
-# single-process deployments). Mirrors the row shape returned by Postgres.
-_MEMORY_PROOF_EVENTS: dict[int, dict[str, Any]] = {}
-_MEMORY_PROOF_EVENTS_LOCK = threading.RLock()
-_MEMORY_PROOF_EVENT_SEQ = 0
-
-
-def reset_memory_proof_events() -> None:
-    """Drop every process-local proof event (test isolation helper)."""
-    global _MEMORY_PROOF_EVENT_SEQ
-    with _MEMORY_PROOF_EVENTS_LOCK:
-        _MEMORY_PROOF_EVENTS.clear()
-        _MEMORY_PROOF_EVENT_SEQ = 0
-
-
-def _insert_memory_proof_event(**fields: Any) -> dict[str, Any]:
-    global _MEMORY_PROOF_EVENT_SEQ
-    with _MEMORY_PROOF_EVENTS_LOCK:
-        _MEMORY_PROOF_EVENT_SEQ += 1
-        row = {
-            "id": _MEMORY_PROOF_EVENT_SEQ,
-            "created_at": datetime.now(timezone.utc),
-            **fields,
-        }
-        row.setdefault("tx_status", None)
-        _MEMORY_PROOF_EVENTS[row["id"]] = row
-        return dict(row)
-
-
-def _memory_proof_events_by(**match: Any) -> list[dict[str, Any]]:
-    with _MEMORY_PROOF_EVENTS_LOCK:
-        rows = [
-            dict(row)
-            for row in _MEMORY_PROOF_EVENTS.values()
-            if all(row.get(key) == value for key, value in match.items() if value is not None)
-        ]
-    rows.sort(key=lambda row: row["id"], reverse=True)
-    return rows
-
-
 def insert_proof_event(
     *,
     event_type: str,
@@ -510,24 +472,7 @@ def insert_proof_event(
     claimed_capture_time: str | None = None,
 ) -> dict[str, Any] | None:
     if not database_url():
-        return _insert_memory_proof_event(
-            event_type=event_type,
-            file_name=file_name,
-            video_hash=video_hash,
-            metadata_hash=metadata_hash,
-            proof_id=proof_id,
-            tier=tier,
-            embedded_hash=embedded_hash,
-            tx_hash=tx_hash,
-            tx_status=tx_status,
-            source_address=source_address,
-            contract_id=contract_id,
-            retention_class=retention_class,
-            expires_at=expires_at,
-            metadata=metadata,
-            time_attestation=time_attestation,
-            claimed_capture_time=claimed_capture_time,
-        )
+        return None
 
     with get_connection() as connection:
         with connection.cursor() as cursor:
@@ -590,7 +535,7 @@ def list_proof_events(
     the next page, or ``None`` when there are no further rows.
     """
     if not database_url():
-        return _memory_proof_events_by(), None
+        return [], None
 
     page_size = clamp_proof_events_limit(limit)
     fetch_size = page_size + 1
@@ -666,7 +611,7 @@ def find_proof_events_by_video(
     cursor_id: int | None = None,
 ) -> tuple[list[dict[str, Any]], str | None]:
     if not database_url():
-        return _memory_proof_events_by(video_hash=video_hash)[:limit], None
+        return [], None
 
     page_size = clamp_proof_events_limit(limit)
     fetch_size = page_size + 1
@@ -1266,9 +1211,79 @@ def purge_expired_events(batch_size: int = RETENTION_BATCH_DEFAULT_SIZE) -> list
 
 
 _JOBS: dict[int, dict[str, Any]] = {}
-# Guards check-then-write on job records: a worker's main loop (deadlines) and
-# its work thread (completion) can touch the same job concurrently.
+# Guards check-then-write on job records: a worker's main loop and its work
+# thread can touch the same job concurrently (release vs. late completion).
 _JOBS_LOCK = threading.RLock()
+
+
+def _with_jobs_lock(func):
+    """Serialise an in-memory job mutation under ``_JOBS_LOCK``."""
+
+    @functools.wraps(func)
+    def locked(*args, **kwargs):
+        with _JOBS_LOCK:
+            return func(*args, **kwargs)
+
+    return locked
+
+
+
+# Bounded per-job attempt history (see docs/job-status.md). Each lease opens an
+# attempt; progress and the terminal outcome are recorded on it. Only the
+# newest JOB_ATTEMPT_HISTORY_LIMIT attempts are kept; ``attempt`` keeps
+# counting, so dropped attempts show up as a gap in the numbering.
+JOB_ATTEMPT_HISTORY_LIMIT = 10
+# Outcomes recorded on an attempt.
+ATTEMPT_COMPLETED = "completed"
+ATTEMPT_FAILED = "failed"
+ATTEMPT_RELEASED = "released"
+# Attempt history is public, so free text (error messages may quote paths or
+# payload values) is never stored. Values that are not a plain code are
+# dropped entirely rather than cleaned, so nothing derived from them leaks.
+_ATTEMPT_REASON_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,63}")
+_ATTEMPT_WORKER_RE = re.compile(r"[A-Za-z0-9_.-]{1,64}")
+
+
+def _attempt_code(value: Any, pattern: re.Pattern[str] = _ATTEMPT_REASON_RE) -> str | None:
+    """Return ``value`` if it is a plain code (e.g. an exception class name), else None."""
+    if isinstance(value, str) and pattern.fullmatch(value):
+        return value
+    return None
+
+
+def _open_attempt(job: dict[str, Any], worker_id: str) -> None:
+    attempts = job.setdefault("attempts", [])
+    number = job.get("_attempt_count", 0) + 1
+    job["_attempt_count"] = number
+    attempts.append(
+        {
+            "attempt": number,
+            "worker_id": _attempt_code(worker_id, _ATTEMPT_WORKER_RE),
+            "leased_at": datetime.now(UTC).isoformat(),
+            "ended_at": None,
+            "outcome": None,
+            "reason": None,
+            "progress": None,
+        }
+    )
+    del attempts[:-JOB_ATTEMPT_HISTORY_LIMIT]
+
+
+def _current_attempt(job: dict[str, Any]) -> dict[str, Any] | None:
+    attempts = job.get("attempts") or []
+    if attempts and attempts[-1].get("outcome") is None:
+        return attempts[-1]
+    return None
+
+
+def _close_attempt(job: dict[str, Any], outcome: str, reason: Any = None) -> None:
+    attempt = _current_attempt(job)
+    if attempt is None:
+        return
+    attempt["outcome"] = outcome
+    attempt["reason"] = _attempt_code(reason)
+    attempt["ended_at"] = datetime.now(UTC).isoformat()
+
 
 # Terminal reasons set when a processing deadline closes a job.
 JOB_QUEUE_EXPIRED = "queue_expired"
@@ -1283,84 +1298,82 @@ DEFAULT_TENANT_ID = "default"
 DEFAULT_MAX_CONCURRENT_VIDEO_JOBS_PER_TENANT = 2
 DEFAULT_MAX_QUEUED_VIDEO_JOBS_PER_TENANT = 10
 DEADLINE_EXCEEDED_REASON = "processing_deadline_exceeded"
-PROCESSING_STATE_CATEGORY = "processing"
+
+
+class TenantQueueLimitExceededError(Exception):
+    """Raised when a tenant exceeds the per-tenant queued video job bound."""
+
+    def __init__(
+        self,
+        *,
+        tenant_id: str,
+        limit: int,
+        queued_count: int,
+        job_type: str,
+    ) -> None:
+        super().__init__(
+            f"tenant '{tenant_id}' exceeded queued {job_type} job limit ({queued_count}/{limit})"
+        )
+        self.tenant_id = tenant_id
+        self.limit = limit
+        self.queued_count = queued_count
+        self.job_type = job_type
+
+
+def max_concurrent_video_jobs_per_tenant() -> int:
+    """Maximum concurrent expensive video jobs allowed per tenant."""
+    return _positive_int_env(
+        "WORKER_MAX_CONCURRENT_VIDEO_JOBS_PER_TENANT",
+        DEFAULT_MAX_CONCURRENT_VIDEO_JOBS_PER_TENANT,
+    )
+
+
+def max_queued_video_jobs_per_tenant() -> int:
+    """Maximum queued (pending) expensive video jobs allowed per tenant."""
+    return _positive_int_env(
+        "WORKER_MAX_QUEUED_VIDEO_JOBS_PER_TENANT",
+        DEFAULT_MAX_QUEUED_VIDEO_JOBS_PER_TENANT,
+    )
+
+
+def _resolve_tenant_id(tenant_id: str | None, payload: dict[str, Any] | None) -> str:
+    raw = tenant_id
+    if raw is None and isinstance(payload, dict):
+        raw = payload.get("tenant_id")
+    if raw is None:
+        return DEFAULT_TENANT_ID
+    if not isinstance(raw, str) or not raw.strip():
+        raise ValueError("tenant_id must be a non-empty string")
+    return raw.strip()
+
+
+def count_tenant_video_jobs(tenant_id: str, *, status: str) -> int:
+    """Count expensive video jobs for *tenant_id* currently in *status*."""
+    return sum(
+        1
+        for job in _JOBS.values()
+        if job.get("status") == status
+        and job.get("type") in EXPENSIVE_VIDEO_JOB_TYPES
+        and job.get("tenant_id", DEFAULT_TENANT_ID) == tenant_id
+    )
+
+
+def get_tenant_video_job_counts() -> dict[str, dict[str, int]]:
+    """Return per-tenant pending and running counts for expensive video jobs."""
+    counts: dict[str, dict[str, int]] = {}
+    for job in _JOBS.values():
+        if job.get("type") not in EXPENSIVE_VIDEO_JOB_TYPES:
+            continue
+        status = job.get("status")
+        if status not in ("pending", "running"):
+            continue
+        tenant = job.get("tenant_id", DEFAULT_TENANT_ID)
+        bucket = counts.setdefault(tenant, {"pending": 0, "running": 0})
+        bucket[status] += 1
+    return counts
 
 
 DEFAULT_CANCELLATION_REASON = "Job cancelled"
-
-# Bounded per-job worker attempt history (issue #1107).
-ATTEMPT_COMPLETED = "completed"
-ATTEMPT_FAILED = "failed"
-ATTEMPT_RELEASED = "released"
-JOB_ATTEMPT_HISTORY_LIMIT = 5
-
-
-def _sanitize_worker_id(worker_id: object) -> str | None:
-    """Keep only short, plain worker identifiers; never payload text."""
-    if not isinstance(worker_id, str):
-        return None
-    text = worker_id.strip()
-    if not text or len(text) > 64:
-        return None
-    if not all(ch.isalnum() or ch in "._:-" for ch in text):
-        return None
-    return text
-
-
-def _attempt_code(reason: object) -> str | None:
-    """Keep only short machine-readable outcome codes (e.g. ``ValueError``)."""
-    if not isinstance(reason, str):
-        return None
-    text = reason.strip()
-    if not text or len(text) > 64:
-        return None
-    if not text[0].isalpha():
-        return None
-    if not all(ch.isalnum() or ch in "._:-" for ch in text):
-        return None
-    return text
-
-
-def _sanitize_attempt_reason(reason: object) -> str | None:
-    """Alias kept for readability at call sites."""
-    return _attempt_code(reason)
-
-
-def _open_attempt(job: dict[str, Any], worker_id: object, now_iso: str) -> dict[str, Any]:
-    """Append a new attempt entry and return it."""
-    history = job.setdefault("attempts", [])
-    seq = int(job.get("_attempt_seq", len(history))) + 1
-    job["_attempt_seq"] = seq
-    attempt = {
-        "attempt": seq,
-        "worker_id": _sanitize_worker_id(worker_id),
-        "outcome": None,
-        "reason": None,
-        "progress": None,
-        "leased_at": now_iso,
-        "ended_at": None,
-    }
-    history.append(attempt)
-    if len(history) > JOB_ATTEMPT_HISTORY_LIMIT:
-        del history[: len(history) - JOB_ATTEMPT_HISTORY_LIMIT]
-    return attempt
-
-
-def _open_attempt_entry(job: dict[str, Any]) -> dict[str, Any] | None:
-    history = job.get("attempts")
-    if not history:
-        return None
-    last = history[-1]
-    return None if last.get("outcome") is not None else last
-
-
-def _close_attempt(job: dict[str, Any], outcome: str, reason: str | None) -> None:
-    attempt = _open_attempt_entry(job)
-    if attempt is None:
-        return
-    attempt["outcome"] = outcome
-    attempt["reason"] = _sanitize_attempt_reason(reason)
-    attempt["ended_at"] = datetime.now(timezone.utc).isoformat()
 
 
 def _cancelled_result(reason: str | None = None) -> dict[str, Any]:
@@ -1373,95 +1386,23 @@ def _cancelled_result(reason: str | None = None) -> dict[str, Any]:
     return {"cancelled": True, "reason": text}
 
 
-class TenantQueueLimitExceededError(Exception):
-    """Raised when a tenant has too many queued video jobs."""
-
-    def __init__(self, tenant_id: str, limit: int, queued_count: int, job_type: str):
-        super().__init__(
-            f"tenant {tenant_id} already has {queued_count} queued video job(s) "
-            f"(limit {limit}); cannot enqueue {job_type}"
-        )
-        self.tenant_id = tenant_id
-        self.limit = limit
-        self.queued_count = queued_count
-        self.job_type = job_type
-
-
-def _resolve_tenant_id(tenant_id: str | None, payload: dict[str, Any] | None) -> str:
-    """Resolve the tenant for a job from an explicit value or the payload."""
-    if isinstance(tenant_id, str) and tenant_id.strip():
-        return tenant_id.strip()
-    if isinstance(payload, dict):
-        value = payload.get("tenant_id")
-        if isinstance(value, str) and value.strip():
-            return value.strip()
-    return DEFAULT_TENANT_ID
-
-
-def max_queued_video_jobs_per_tenant() -> int:
-    """Per-tenant queue bound for expensive video jobs."""
-    raw = os.getenv("WORKER_MAX_QUEUED_VIDEO_JOBS_PER_TENANT")
-    if raw is None or not raw.strip():
-        return DEFAULT_MAX_QUEUED_VIDEO_JOBS_PER_TENANT
-    try:
-        value = int(raw)
-    except ValueError:
-        return DEFAULT_MAX_QUEUED_VIDEO_JOBS_PER_TENANT
-    return value if value > 0 else DEFAULT_MAX_QUEUED_VIDEO_JOBS_PER_TENANT
-
-
-def max_concurrent_video_jobs_per_tenant() -> int:
-    """Per-tenant concurrency bound for expensive video jobs."""
-    raw = os.getenv("WORKER_MAX_CONCURRENT_VIDEO_JOBS_PER_TENANT")
-    if raw is None or not raw.strip():
-        return DEFAULT_MAX_CONCURRENT_VIDEO_JOBS_PER_TENANT
-    try:
-        value = int(raw)
-    except ValueError:
-        return DEFAULT_MAX_CONCURRENT_VIDEO_JOBS_PER_TENANT
-    return value if value > 0 else DEFAULT_MAX_CONCURRENT_VIDEO_JOBS_PER_TENANT
-
-
-def count_tenant_video_jobs(tenant_id: str, status: str | None = None) -> int:
-    """Count a tenant's video jobs, optionally filtered by status."""
-    with _JOBS_LOCK:
-        return sum(
-            1
-            for job in _JOBS.values()
-            if job.get("tenant_id", DEFAULT_TENANT_ID) == tenant_id
-            and job.get("type") in EXPENSIVE_VIDEO_JOB_TYPES
-            and (status is None or job.get("status") == status)
-        )
-
-
-def get_tenant_video_job_counts() -> dict[str, dict[str, int]]:
-    """Return per-tenant pending/running counts for expensive video jobs."""
-    counts: dict[str, dict[str, int]] = {}
-    with _JOBS_LOCK:
-        for job in _JOBS.values():
-            if job.get("type") not in EXPENSIVE_VIDEO_JOB_TYPES:
-                continue
-            tenant = job.get("tenant_id", DEFAULT_TENANT_ID)
-            bucket = counts.setdefault(tenant, {"pending": 0, "running": 0})
-            status = job.get("status")
-            if status == "pending":
-                bucket["pending"] += 1
-            elif status == "running":
-                bucket["running"] += 1
-    return counts
-
-
 def enqueue_job(
     job_type: str,
     payload: dict[str, Any],
     *,
     tenant_id: str | None = None,
+    max_queued_per_tenant: int | None = None,
     deadline_at: datetime | None = None,
     deadline_seconds: float | None = None,
     now: datetime | None = None,
-    max_queued_per_tenant: int | None = None,
 ) -> int:
-    """Enqueue a background job and return its job id."""
+    """Enqueue a background job and return its job id.
+
+    Expensive video jobs (``embed``, ``extract``) are bounded per tenant via
+    ``max_queued_per_tenant`` (or ``WORKER_MAX_QUEUED_VIDEO_JOBS_PER_TENANT``).
+    Optional ``deadline_at`` / ``deadline_seconds`` preserve an independent
+    processing deadline on the job record.
+    """
     global _next_job_id
     resolved_tenant = _resolve_tenant_id(tenant_id, payload)
 
@@ -1510,6 +1451,7 @@ def enqueue_job(
         "status": "pending",
         "result": None,
         "progress": None,
+        "retry_count": 0,
         "created_at": current.isoformat(),
         # Queue expiry is measured from when the job (re)entered the queue.
         "_queued_at": time.time(),
@@ -1521,16 +1463,11 @@ def enqueue_job(
 
 
 def get_job(job_id: int) -> dict[str, Any] | None:
-    """Return a job by id, or None. Attempt history is deep-copied."""
-    job = _JOBS.get(job_id)
-    if job is None:
-        return None
-    view = dict(job)
-    if "attempts" in view:
-        view["attempts"] = [dict(attempt) for attempt in view["attempts"]]
-    return view
+    """Return a job by id, or None."""
+    return _JOBS.get(job_id)
 
 
+@_with_jobs_lock
 def cancel_job(job_id: int, *, reason: str | None = None) -> bool:
     """Cancel a pending or running job without affecting failure retry counts.
 
@@ -1548,6 +1485,7 @@ def cancel_job(job_id: int, *, reason: str | None = None) -> bool:
     return False
 
 
+@_with_jobs_lock
 def mark_job_cancelled(job_id: int, reason: str | None = None) -> bool:
     """Record intentional worker cancellation for a job.
 
@@ -1569,6 +1507,23 @@ def mark_job_cancelled(job_id: int, reason: str | None = None) -> bool:
     if status in ("pending", "running"):
         return cancel_job(job_id, reason=reason)
     return False
+
+
+DEFAULT_HEARTBEAT_STALE_SECONDS = 300.0
+STALE_HEARTBEAT_REASON = "stale_worker_heartbeat"
+PROCESSING_STATE_CATEGORY = "processing_state"
+
+
+def _parse_iso_utc(value: Any) -> datetime | None:
+    if isinstance(value, datetime):
+        return value if value.tzinfo is not None else value.replace(tzinfo=timezone.utc)
+    if not isinstance(value, str) or not value.strip():
+        return None
+    try:
+        parsed = datetime.fromisoformat(value)
+    except ValueError:
+        return None
+    return parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=timezone.utc)
 
 
 def is_job_cancelled(job_id: int) -> bool:
@@ -1597,6 +1552,7 @@ def _claim_is_current(job: dict[str, Any], generation: int | None, action: str) 
     return False
 
 
+@_with_jobs_lock
 def lease_job(
     worker_id: str,
     job_types: list[str],
@@ -1637,77 +1593,75 @@ def lease_job(
         current = current.replace(tzinfo=timezone.utc)
     current_iso = current.isoformat()
 
-    with _JOBS_LOCK:
-        running_video_by_tenant: dict[str, int] = {}
-        for job in _JOBS.values():
-            if job.get("status") == "running" and job.get("type") in EXPENSIVE_VIDEO_JOB_TYPES:
-                tenant = job.get("tenant_id", DEFAULT_TENANT_ID)
-                running_video_by_tenant[tenant] = running_video_by_tenant.get(tenant, 0) + 1
+    running_video_by_tenant: dict[str, int] = {}
+    for job in _JOBS.values():
+        if job.get("status") == "running" and job.get("type") in EXPENSIVE_VIDEO_JOB_TYPES:
+            tenant = job.get("tenant_id", DEFAULT_TENANT_ID)
+            running_video_by_tenant[tenant] = running_video_by_tenant.get(tenant, 0) + 1
 
-        eligible_video: list[dict[str, Any]] = []
-        eligible_other: list[dict[str, Any]] = []
-        for job in _JOBS.values():
-            if job.get("status") != "pending" or job.get("type") not in job_types:
+    eligible_video: list[dict[str, Any]] = []
+    eligible_other: list[dict[str, Any]] = []
+    for job in _JOBS.values():
+        if job.get("status") != "pending" or job.get("type") not in job_types:
+            continue
+        deadline = _parse_iso_utc(job.get("deadline_at"))
+        if deadline is not None and current >= deadline:
+            job["status"] = "failed"
+            job["error"] = "processing deadline exceeded"
+            job["failed_at"] = current_iso
+            job["processing_state"] = {
+                "reason": DEADLINE_EXCEEDED_REASON,
+                "retryable": False,
+                "category": PROCESSING_STATE_CATEGORY,
+                "cryptographic_failure": False,
+                "detected_at": current_iso,
+            }
+            continue
+        if job.get("type") in EXPENSIVE_VIDEO_JOB_TYPES:
+            tenant = job.get("tenant_id", DEFAULT_TENANT_ID)
+            if running_video_by_tenant.get(tenant, 0) >= concurrent_limit:
                 continue
-            deadline = _parse_iso_utc(job.get("deadline_at"))
-            if deadline is not None and current >= deadline:
-                job["status"] = "failed"
-                job["error"] = "processing deadline exceeded"
-                job["failed_at"] = current_iso
-                job["processing_state"] = {
-                    "reason": DEADLINE_EXCEEDED_REASON,
-                    "retryable": False,
-                    "category": PROCESSING_STATE_CATEGORY,
-                    "cryptographic_failure": False,
-                    "detected_at": current_iso,
-                }
-                continue
-            if job.get("type") in EXPENSIVE_VIDEO_JOB_TYPES:
-                tenant = job.get("tenant_id", DEFAULT_TENANT_ID)
-                if running_video_by_tenant.get(tenant, 0) >= concurrent_limit:
-                    continue
-                eligible_video.append(job)
-            else:
-                eligible_other.append(job)
-
-        chosen: dict[str, Any] | None = None
-        best_video: dict[str, Any] | None = None
-        if eligible_video:
-            best_video = min(
-                eligible_video,
-                key=lambda j: (
-                    running_video_by_tenant.get(j.get("tenant_id", DEFAULT_TENANT_ID), 0),
-                    _TENANT_LAST_LEASED_SEQ.get(j.get("tenant_id", DEFAULT_TENANT_ID), -1),
-                    j["id"],
-                ),
-            )
-        best_other = min(eligible_other, key=lambda j: j["id"]) if eligible_other else None
-
-        if best_video is not None and best_other is not None:
-            chosen = best_other if best_other["id"] < best_video["id"] else best_video
+            eligible_video.append(job)
         else:
-            chosen = best_video if best_video is not None else best_other
+            eligible_other.append(job)
 
-        if chosen is None:
-            return None
+    chosen: dict[str, Any] | None = None
+    best_video: dict[str, Any] | None = None
+    if eligible_video:
+        best_video = min(
+            eligible_video,
+            key=lambda j: (
+                running_video_by_tenant.get(j.get("tenant_id", DEFAULT_TENANT_ID), 0),
+                _TENANT_LAST_LEASED_SEQ.get(j.get("tenant_id", DEFAULT_TENANT_ID), -1),
+                j["id"],
+            ),
+        )
+    best_other = min(eligible_other, key=lambda j: j["id"]) if eligible_other else None
 
-        chosen["status"] = "running"
-        chosen["worker_id"] = worker_id
-        chosen["leased_at"] = current_iso
-        chosen["heartbeat_at"] = current_iso
-        chosen["lease_duration_seconds"] = lease_seconds
-        # Every lease invalidates results from an earlier claim on this job.
-        chosen["_claim_generation"] = chosen.get("_claim_generation", 0) + 1
-        _open_attempt(chosen, worker_id, current_iso)
-        chosen.pop("processing_state", None)
-        # Execution timeout is measured from the lease.
-        chosen["_started_at"] = time.time()
-        if chosen.get("type") in EXPENSIVE_VIDEO_JOB_TYPES:
-            _lease_seq += 1
-            _TENANT_LAST_LEASED_SEQ[chosen.get("tenant_id", DEFAULT_TENANT_ID)] = _lease_seq
-        snapshot = dict(chosen)
-        snapshot["attempts"] = [dict(attempt) for attempt in chosen.get("attempts", [])]
-        return snapshot
+    if best_video is not None and best_other is not None:
+        chosen = best_other if best_other["id"] < best_video["id"] else best_video
+    else:
+        chosen = best_video if best_video is not None else best_other
+
+    if chosen is None:
+        return None
+
+    chosen["status"] = "running"
+    chosen["worker_id"] = worker_id
+    chosen["leased_at"] = current_iso
+    chosen["heartbeat_at"] = current_iso
+    chosen["lease_duration_seconds"] = lease_seconds
+    chosen.pop("processing_state", None)
+    # Execution timeout is measured from the lease.
+    chosen["_started_at"] = time.time()
+    chosen["_claim_generation"] = chosen.get("_claim_generation", 0) + 1
+    _open_attempt(chosen, worker_id)
+    if chosen.get("type") in EXPENSIVE_VIDEO_JOB_TYPES:
+        _lease_seq += 1
+        _TENANT_LAST_LEASED_SEQ[chosen.get("tenant_id", DEFAULT_TENANT_ID)] = _lease_seq
+    leased = dict(chosen)
+    leased["attempts"] = [dict(attempt) for attempt in chosen["attempts"]]
+    return leased
 
 
 def _close_by_deadline(job: dict[str, Any], reason: str, message: str) -> None:
@@ -1796,7 +1750,7 @@ def _closed_by_deadline(job: dict[str, Any], action: str) -> bool:
     )
     return True
 
-
+@_with_jobs_lock
 def heartbeat_job(
     job_id: int,
     progress: float | None = None,
@@ -1816,15 +1770,15 @@ def heartbeat_job(
     lease_seconds = float(lease_duration)
     if lease_seconds <= 0:
         raise ValueError("lease_duration must be positive")
-    with _JOBS_LOCK:
-        job = _JOBS.get(job_id)
-        if job and job.get("status") == "running" and _claim_is_current(job, generation, "heartbeat"):
-            current = now if now is not None else datetime.now(timezone.utc)
-            if current.tzinfo is None:
-                current = current.replace(tzinfo=timezone.utc)
-            job["heartbeat_at"] = current.isoformat()
-            job["lease_duration_seconds"] = lease_seconds
-            job.pop("processing_state", None)
+    job = _JOBS.get(job_id)
+    if job and job.get("status") == "running" and _claim_is_current(job, generation, "heartbeat"):
+        current = now if now is not None else datetime.now(timezone.utc)
+        if current.tzinfo is None:
+            current = current.replace(tzinfo=timezone.utc)
+        job["heartbeat_at"] = current.isoformat()
+        job["lease_duration_seconds"] = lease_seconds
+        job.pop("processing_state", None)
+
 
 def get_job_heartbeat_state(
     job: dict[str, Any],
@@ -1891,6 +1845,7 @@ def get_job_heartbeat_state(
     }
 
 
+@_with_jobs_lock
 def reclaim_stale_jobs(
     *,
     now: datetime | None = None,
@@ -1919,9 +1874,11 @@ def reclaim_stale_jobs(
         if not state["stale"]:
             continue
         _close_attempt(job, ATTEMPT_RELEASED, STALE_HEARTBEAT_REASON)
-        job["_claim_generation"] = job.get("_claim_generation", 0) + 1
         job["status"] = "pending"
         job.pop("worker_id", None)
+        # Reclaiming releases the claim: fence late writes from the
+        # worker whose heartbeat went stale.
+        job["_claim_generation"] = job.get("_claim_generation", 0) + 1
         # Back in the queue: queue expiry restarts, as for a retryable release.
         job["_queued_at"] = current.timestamp()
         job["processing_state"] = {
@@ -1951,6 +1908,7 @@ JOB_PROGRESS_PHASE_MAX_LENGTH = 64
 TERMINAL_JOB_STATUSES = frozenset({"completed", "failed", "cancelled"})
 
 
+@_with_jobs_lock
 def report_job_progress(
     job_id: int,
     phase: str,
@@ -1964,86 +1922,125 @@ def report_job_progress(
 
     ``phase`` is a short machine-readable step name (for example
     ``"embedding"``); ``percent`` is 0-100 or ``None`` when the step has no
-    measurable fraction. Updates are throttled to at most one per
-    ``JOB_PROGRESS_MIN_INTERVAL_SECONDS`` per job, and only running jobs are
-    updated; an update from a stale claim ``generation`` is ignored. Returns
-    True when the update was stored.
+    measurable fraction. When ``stage_revision`` is supplied, it must be a
+    non-negative integer and is enforced monotonically so late updates from a
+    completed stage are rejected regardless of wall-clock ordering. Updates are
+    throttled to at most one per ``JOB_PROGRESS_MIN_INTERVAL_SECONDS`` per job,
+    and only running jobs are updated; an update from a stale claim
+    ``generation`` is ignored. Returns True when the update was stored.
     """
-    with _JOBS_LOCK:
-        job = _JOBS.get(job_id)
-        if not job or job.get("status") != "running":
+    job = _JOBS.get(job_id)
+    if not job or job.get("status") != "running":
+        return False
+    if not _claim_is_current(job, generation, "progress"):
+        return False
+    if not isinstance(phase, str) or not phase.strip():
+        raise ValueError("progress phase must be a non-empty string")
+    phase = phase.strip()[:JOB_PROGRESS_PHASE_MAX_LENGTH]
+    if percent is not None:
+        try:
+            percent = float(percent)
+        except (TypeError, ValueError):
+            raise ValueError("progress percent must be a number or None") from None
+        if percent != percent:  # NaN
+            raise ValueError("progress percent must be a number or None")
+        percent = round(min(100.0, max(0.0, percent)), 1)
+    if stage_revision is not None:
+        if isinstance(stage_revision, bool) or not isinstance(stage_revision, int) or stage_revision < 0:
+            raise ValueError("progress stage_revision must be a non-negative integer")
+        current_revision = job.get("_stage_revision")
+        if current_revision is not None and stage_revision < current_revision:
             return False
-        if not _claim_is_current(job, generation, "progress"):
-            return False
-        if not isinstance(phase, str) or not phase.strip():
-            raise ValueError("progress phase must be a non-empty string")
-        phase = phase.strip()[:JOB_PROGRESS_PHASE_MAX_LENGTH]
-        if percent is not None:
-            try:
-                percent = float(percent)
-            except (TypeError, ValueError):
-                raise ValueError("progress percent must be a number or None") from None
-            if percent != percent:  # NaN
-                raise ValueError("progress percent must be a number or None")
-            percent = round(min(100.0, max(0.0, percent)), 1)
-        current = time.monotonic() if now is None else now
-        last = job.get("_progress_at")
-        if last is not None and current - last < JOB_PROGRESS_MIN_INTERVAL_SECONDS:
-            return False
-        job["_progress_at"] = current
-        job["progress"] = {"phase": phase, "percent": percent}
-        attempt = _open_attempt_entry(job)
-        if attempt is not None:
-            attempt["progress"] = {"phase": phase, "percent": percent}
-        return True
+        if current_revision is None or stage_revision > current_revision:
+            job["_stage_revision"] = stage_revision
+    current = time.monotonic() if now is None else now
+    last = job.get("_progress_at")
+    if last is not None and current - last < JOB_PROGRESS_MIN_INTERVAL_SECONDS:
+        return False
+    job["_progress_at"] = current
+    job["progress"] = {"phase": phase, "percent": percent}
+    attempt = _current_attempt(job)
+    if attempt is not None:
+        attempt["progress"] = {"phase": phase, "percent": percent}
+    return True
 
 
-def complete_job(job_id: int, result: Any = None, *, generation: int | None = None) -> None:
-    """Mark an in-memory job completed (fenced by claim generation)."""
-    with _JOBS_LOCK:
-        job = _JOBS.get(job_id)
-        if not job or _closed_by_deadline(job, "complete"):
-            # A job closed by a processing deadline is final: a late result
-            # from the process that overran it is dropped.
-            return
-        if not _claim_is_current(job, generation, "complete"):
-            return
-        _close_attempt(job, ATTEMPT_COMPLETED, None)
-        job["status"] = "completed"
-        job["result"] = result
-        job["completed_at"] = datetime.now(timezone.utc).isoformat()
+@_with_jobs_lock
+def complete_job(job_id: int, result: Any = None, *, generation: int | None = None) -> bool:
+    """Mark an in-memory job completed (closing its current attempt).
+
+    Terminal jobs are never modified. With ``generation``, the result is
+    committed only if that claim is still the current one and still running,
+    so a replaced worker cannot overwrite a newer result. Returns True when
+    the result was committed.
+    """
+    job = _JOBS.get(job_id)
+    if not job or not _claim_is_current(job, generation, "complete"):
+        return False
+    if _closed_by_deadline(job, "complete"):
+        # A late result from the process that overran a deadline is dropped.
+        return False
+    if generation is not None and job.get("status") != "running":
+        # The claim was already released: a late result must not overwrite it.
+        logger.warning("job_claim_settled job_id=%s status=%s", job_id, job.get("status"))
+        return False
+    if job.get("status") in TERMINAL_JOB_STATUSES:
+        return False
+    _close_attempt(job, ATTEMPT_COMPLETED)
+    job["status"] = "completed"
+    job["result"] = result
+    job["completed_at"] = datetime.now(timezone.utc).isoformat()
+    return True
 
 
+@_with_jobs_lock
 def fail_job(
     job_id: int,
     error: str,
     *,
     is_fatal: bool = False,
-    generation: int | None = None,
     reason: str | None = None,
-) -> None:
-    """Mark an in-memory job failed (fatal) or pending for retry."""
-    with _JOBS_LOCK:
-        job = _JOBS.get(job_id)
-        if not job or _closed_by_deadline(job, "fail"):
-            return
-        if not _claim_is_current(job, generation, "fail"):
-            return
-        _close_attempt(
-            job,
-            ATTEMPT_FAILED if is_fatal else ATTEMPT_RELEASED,
-            reason,
-        )
-        job["error"] = sanitize_job_error(error)
-        job["failed_at"] = datetime.now(timezone.utc).isoformat()
-        if is_fatal:
-            job["status"] = "failed"
-        else:
-            # Releasing the claim invalidates any result from the old generation.
-            job["_claim_generation"] = job.get("_claim_generation", 0) + 1
-            job["status"] = "pending"
-            job.pop("worker_id", None)
-            job["_queued_at"] = time.time()  # back in the queue: queue expiry restarts
+    generation: int | None = None,
+) -> bool:
+    """Mark an in-memory job failed (fatal) or pending for retry.
+
+    The current attempt is closed as ``"failed"`` (fatal) or ``"released"``
+    (back to the queue). ``reason`` is a short machine code for the attempt
+    history, such as the exception class name; the free-text ``error`` is
+    never copied into the history. Terminal jobs (completed, failed, cancelled)
+    are never transitioned back to pending or running, and cancellation is
+    never counted in ``retry_count``.
+
+    A retryable failure releases the claim and bumps ``_claim_generation``,
+    which fences any late write from the worker that held it. With
+    ``generation``, a failure reported by a stale claim, or for a job that is
+    no longer running, is ignored. Returns True when the job was updated.
+    """
+    job = _JOBS.get(job_id)
+    if not job or not _claim_is_current(job, generation, "fail"):
+        return False
+    if _closed_by_deadline(job, "fail"):
+        return False
+    if generation is not None and job.get("status") != "running":
+        # Never turn a released claim's job back into pending from a late write.
+        logger.warning("job_claim_settled job_id=%s status=%s", job_id, job.get("status"))
+        return False
+    if job.get("status") in TERMINAL_JOB_STATUSES:
+        return False
+    _close_attempt(job, ATTEMPT_FAILED if is_fatal else ATTEMPT_RELEASED, reason)
+    job["error"] = sanitize_job_error(error)
+    job["failed_at"] = datetime.now(timezone.utc).isoformat()
+    if is_fatal:
+        job["status"] = "failed"
+    else:
+        job["retry_count"] = int(job.get("retry_count", 0)) + 1
+        job["status"] = "pending"
+        job.pop("worker_id", None)
+        job.pop("_stage_revision", None)
+        job.pop("_progress_at", None)
+        job["_queued_at"] = time.time()  # back in the queue: queue expiry restarts
+        job["_claim_generation"] = job.get("_claim_generation", 0) + 1
+    return True
 
 
 def get_job_queue_metrics() -> dict[str, Any]:
@@ -2584,19 +2581,3 @@ def save_indexer_checkpoint_manifest(
         cursor=cursor_val,
         ledger=ledger_val if isinstance(ledger_val, int) else None,
     )
-
-
-DEFAULT_HEARTBEAT_STALE_SECONDS = 300.0
-STALE_HEARTBEAT_REASON = "stale_worker_heartbeat"
-
-
-def _parse_iso_utc(value: Any) -> datetime | None:
-    if isinstance(value, datetime):
-        return value if value.tzinfo is not None else value.replace(tzinfo=timezone.utc)
-    if not isinstance(value, str) or not value.strip():
-        return None
-    try:
-        parsed = datetime.fromisoformat(value)
-    except ValueError:
-        return None
-    return parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=timezone.utc)

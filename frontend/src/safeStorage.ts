@@ -1,5 +1,126 @@
 type StorageName = 'localStorage' | 'sessionStorage'
 
+export type VaultErrorCode =
+  | 'VAULT_EMPTY'
+  | 'VAULT_CORRUPTED'
+  | 'VAULT_UNSUPPORTED_VERSION'
+  | 'VAULT_ENCRYPTION_FAILED'
+  | 'VAULT_DECRYPTION_FAILED'
+  | 'VAULT_STORAGE_READ_FAILED'
+  | 'VAULT_STORAGE_WRITE_FAILED'
+  | 'VAULT_STORAGE_REMOVE_FAILED'
+  | 'STORAGE_UNAVAILABLE'
+  | 'STORAGE_QUOTA_EXCEEDED'
+  | 'UNKNOWN_ERROR'
+
+export interface RedactedErrorCause {
+  name: string
+  code: VaultErrorCode
+  redacted: true
+  cause?: RedactedErrorCause
+}
+
+export interface SerializedVaultError {
+  name: string
+  code: VaultErrorCode
+  operation: string
+  redacted: true
+  message: string
+  cause?: RedactedErrorCause
+}
+
+const KNOWN_ERROR_CODES = new Set<VaultErrorCode>([
+  'VAULT_EMPTY',
+  'VAULT_CORRUPTED',
+  'VAULT_UNSUPPORTED_VERSION',
+  'VAULT_ENCRYPTION_FAILED',
+  'VAULT_DECRYPTION_FAILED',
+  'VAULT_STORAGE_READ_FAILED',
+  'VAULT_STORAGE_WRITE_FAILED',
+  'VAULT_STORAGE_REMOVE_FAILED',
+  'STORAGE_UNAVAILABLE',
+  'STORAGE_QUOTA_EXCEEDED',
+  'UNKNOWN_ERROR',
+])
+
+const MAX_CAUSE_DEPTH = 4
+
+export function classifyErrorCode(error: unknown, fallback: VaultErrorCode = 'UNKNOWN_ERROR'): VaultErrorCode {
+  if (error && typeof error === 'object') {
+    const candidate = error as { code?: unknown; name?: unknown }
+    if (typeof candidate.code === 'string' && KNOWN_ERROR_CODES.has(candidate.code as VaultErrorCode)) {
+      return candidate.code as VaultErrorCode
+    }
+    if (candidate.name === 'QuotaExceededError') return 'STORAGE_QUOTA_EXCEEDED'
+    if (candidate.name === 'SecurityError') return 'STORAGE_UNAVAILABLE'
+    if (candidate.name === 'OperationError') return 'VAULT_DECRYPTION_FAILED'
+  }
+  return fallback
+}
+
+export function redactErrorCause(
+  cause: unknown,
+  fallbackCode: VaultErrorCode = 'UNKNOWN_ERROR',
+  depth = 0
+): RedactedErrorCause | undefined {
+  if (cause === undefined || cause === null || depth >= MAX_CAUSE_DEPTH) {
+    return undefined
+  }
+
+  const name =
+    cause instanceof Error
+      ? cause.name || 'Error'
+      : typeof cause === 'object' && typeof (cause as { name?: unknown }).name === 'string'
+        ? ((cause as { name: string }).name || 'Error')
+        : typeof cause
+
+  const nestedRaw =
+    typeof cause === 'object' && 'cause' in cause ? (cause as { cause?: unknown }).cause : undefined
+
+  const redactedCause: RedactedErrorCause = {
+    name,
+    code: classifyErrorCode(cause, fallbackCode),
+    redacted: true,
+  }
+
+  const nested = redactErrorCause(nestedRaw, fallbackCode, depth + 1)
+  if (nested) {
+    redactedCause.cause = nested
+  }
+
+  return redactedCause
+}
+
+export class VaultStorageError extends Error {
+  readonly code: VaultErrorCode
+  readonly operation: string
+  readonly redacted = true as const
+  override readonly cause?: RedactedErrorCause
+
+  constructor(
+    code: VaultErrorCode,
+    operation: string,
+    options?: { message?: string; cause?: unknown }
+  ) {
+    super(options?.message ?? `Vault storage operation "${operation}" failed (${code})`)
+    this.name = 'VaultStorageError'
+    this.code = code
+    this.operation = operation
+    this.cause = redactErrorCause(options?.cause, code)
+  }
+
+  toJSON(): SerializedVaultError {
+    return {
+      name: this.name,
+      code: this.code,
+      operation: this.operation,
+      redacted: this.redacted,
+      message: this.message,
+      ...(this.cause ? { cause: this.cause } : {}),
+    }
+  }
+}
+
 export type SafeStorageLike = {
   setItem(key: string, value: string): void
   getItem(key: string): string | null
@@ -71,13 +192,17 @@ export function addCrossTabStorageListener(
  * - selectedTier: the active public identity-tier selection
  * - vaultRecoveryRehearsed: whether the one-time vault recovery rehearsal has completed
  *
+ * Vault backup export destinations and encrypted backup payloads are never persisted
+ * in `safeStorage`; destinations must be explicitly selected by the user per export.
+ *
  * Everything else is excluded by construction. In particular, seeds, proof
  * witnesses, generated proofs, and raw private inputs must remain in memory.
  * 
- * Note: Credential seeds may be stored locally ONLY in the encrypted VaultEnvelope 
- * managed by `CredentialVault`, which provides explicit lock/unlock semantics.
- * Vault backup export destinations and encrypted backup payloads are never persisted
- * in `safeStorage`; destinations must be explicitly selected by the user per export.
+ * Note: Credential seeds may be stored locally ONLY in the encrypted VaultEnvelope
+ * managed by `CredentialVault`, which provides explicit lock/unlock semantics,
+ * publishes its supported format parameters via `VAULT_FORMAT_COMPATIBILITY`, and
+ * performs staged format migration (preserving the previous encrypted envelope in
+ * `harpocrates:credential-vault:backup` until the replacement envelope verifies).
  */
 function sanitizePreferences(value: unknown): PersistedUiPreferences {
   if (!value || typeof value !== 'object') return {}
@@ -121,8 +246,7 @@ export function createIsolatedStateContainer(): Storage {
       return store.has(key) ? store.get(key)! : null
     },
     key(index: number): string | null {
-      const keys = Array.from(store.keys())
-      return keys[index] ?? null
+      return Array.from(store.keys())[index] ?? null
     },
     removeItem(key: string): void {
       store.delete(key)
@@ -136,33 +260,53 @@ export function createIsolatedStateContainer(): Storage {
 export type StorageTarget = StorageName | Storage
 
 export function createSafeStorage(target: StorageTarget) {
-  function getStorage(): Storage {
-    if (typeof target === 'string') {
-      return browserStorage(target)
-    }
-    return target
-  }
-
+  const getStorage = (): Storage => (typeof target === 'string' ? browserStorage(target) : target)
   return {
     setItem(key: string, value: string) {
-      getStorage().setItem(key, value)
+      try {
+        getStorage().setItem(key, value)
+      } catch (err) {
+        const code = classifyErrorCode(err, 'VAULT_STORAGE_WRITE_FAILED')
+        throw new VaultStorageError(code, 'setItem', { cause: err })
+      }
     },
 
     getItem(key: string): string | null {
-      return getStorage().getItem(key)
+      try {
+        return getStorage().getItem(key)
+      } catch (err) {
+        const code = classifyErrorCode(err, 'VAULT_STORAGE_READ_FAILED')
+        throw new VaultStorageError(code, 'getItem', { cause: err })
+      }
     },
 
     removeItem(key: string) {
-      getStorage().removeItem(key)
+      try {
+        getStorage().removeItem(key)
+      } catch (err) {
+        const code = classifyErrorCode(err, 'VAULT_STORAGE_REMOVE_FAILED')
+        throw new VaultStorageError(code, 'removeItem', { cause: err })
+      }
     },
 
     setUiPreferences(value: PersistedUiPreferences) {
       const safe = sanitizePreferences(value)
-      getStorage().setItem(STORAGE_KEY, JSON.stringify(safe))
+      try {
+        getStorage().setItem(STORAGE_KEY, JSON.stringify(safe))
+      } catch (err) {
+        const code = classifyErrorCode(err, 'VAULT_STORAGE_WRITE_FAILED')
+        throw new VaultStorageError(code, 'setUiPreferences', { cause: err })
+      }
     },
 
     getUiPreferences(): PersistedUiPreferences {
-      const stored = getStorage().getItem(STORAGE_KEY)
+      let stored: string | null
+      try {
+        stored = getStorage().getItem(STORAGE_KEY)
+      } catch (err) {
+        const code = classifyErrorCode(err, 'VAULT_STORAGE_READ_FAILED')
+        throw new VaultStorageError(code, 'getUiPreferences', { cause: err })
+      }
       if (!stored) return {}
 
       try {
@@ -173,10 +317,18 @@ export function createSafeStorage(target: StorageTarget) {
     },
 
     clearUiPreferences() {
-      getStorage().removeItem(STORAGE_KEY)
+      try {
+        getStorage().removeItem(STORAGE_KEY)
+      } catch (err) {
+        const code = classifyErrorCode(err, 'VAULT_STORAGE_REMOVE_FAILED')
+        throw new VaultStorageError(code, 'clearUiPreferences', { cause: err })
+      }
     },
 
     onKeyChange(key: string, listener: CrossTabStorageListener): () => void {
+      // Cross-tab storage events only exist for the live localStorage; isolated and
+      // sessionStorage targets never participate.
+      if (target !== 'localStorage') return () => {}
       return addCrossTabStorageListener(key, listener)
     },
   }

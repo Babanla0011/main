@@ -274,8 +274,15 @@ class AppHardeningTest(unittest.TestCase):
         )
 
         self.assertEqual(response.status_code, 400)
-        # Legacy flat body for missing multipart fields (documented contract).
-        self.assertEqual(response.json["error"], "video and metadata are required")
+        self.assertEqual(response.json["ok"], False)
+        self.assertIn("error", response.json)
+        self.assertIn("code", response.json["error"])
+        self.assertIn("message", response.json["error"])
+        self.assertIn("request_id", response.json["error"])
+        self.assertEqual(response.json["error"]["code"], "VALIDATION_ERROR")
+        self.assertEqual(
+            response.json["error"]["message"], "video and metadata are required"
+        )
 
     def test_error_response_request_id_header_matches_body(self) -> None:
         response = self.client.post(
@@ -286,7 +293,7 @@ class AppHardeningTest(unittest.TestCase):
 
         self.assertEqual(response.status_code, 400)
         header_id = response.headers.get("X-Request-Id")
-        body_id = response.json["request_id"]
+        body_id = response.json["error"]["request_id"]
         self.assertEqual(header_id, body_id)
 
     def test_forwarded_x_request_id_is_preserved(self) -> None:
@@ -347,8 +354,10 @@ class AppHardeningTest(unittest.TestCase):
 
         self.assertEqual(response.status_code, 400)
         extract.assert_not_called()
-        self.assertEqual(response.json["error"]["code"], "VALIDATION_ERROR")
-        self.assertIn("signature", response.json["error"]["message"])
+        self.assertEqual(
+            response.json["error"],
+            "uploaded file failed signature scan; invalid or unsupported video format",
+        )
 
     def test_embed_rejects_missing_metadata_fields(self) -> None:
         response = self.client.post(
@@ -474,7 +483,7 @@ class AppHardeningTest(unittest.TestCase):
         )
 
         self.assertEqual(response.status_code, 500)
-        self.assertEqual(response.json["error"]["message"], "ffmpeg is required for steganography processing")
+        self.assertEqual(response.json["error"], "ffmpeg is required for steganography processing")
 
     def test_embed_ffprobe_failure_removes_temp_directory(self) -> None:
         def require_video_tool(binary: str) -> str:
@@ -492,7 +501,7 @@ class AppHardeningTest(unittest.TestCase):
         )
 
         self.assertEqual(response.status_code, 500)
-        self.assertEqual(response.json["error"]["message"], "ffprobe is required for steganography processing")
+        self.assertEqual(response.json["error"], "ffprobe is required for steganography processing")
 
     def test_extract_failure_removes_temp_directory(self) -> None:
         response = self.post_with_tracked_tempdirs(
@@ -502,7 +511,7 @@ class AppHardeningTest(unittest.TestCase):
         )
 
         self.assertEqual(response.status_code, 500)
-        self.assertEqual(response.json["error"]["message"], "metadata extraction failed")
+        self.assertEqual(response.json["error"], "metadata extraction failed")
 
     def test_embed_database_failure_removes_temp_directory(self) -> None:
         def fake_embed(_source_path: str, output_path: str, _metadata: dict[str, object]) -> None:
@@ -521,7 +530,7 @@ class AppHardeningTest(unittest.TestCase):
         )
 
         self.assertEqual(response.status_code, 500)
-        self.assertEqual(response.json["error"]["message"], "database write failed")
+        self.assertEqual(response.json["error"], "database write failed")
 
     def test_extract_database_failure_removes_temp_directory(self) -> None:
         response = self.post_with_tracked_tempdirs(
@@ -532,7 +541,7 @@ class AppHardeningTest(unittest.TestCase):
         )
 
         self.assertEqual(response.status_code, 500)
-        self.assertEqual(response.json["error"]["message"], "database write failed")
+        self.assertEqual(response.json["error"], "database write failed")
 
     def post_with_tracked_tempdirs(self, path: str, data: dict[str, object], *patches):
         observed: list[Path] = []
@@ -883,8 +892,8 @@ def valid_register_payload(**overrides) -> dict[str, object]:
         "tier": "source",
         "txHash": "dd" * 32,
         "txStatus": "confirmed",
-        "sourceAddress": "GDVRSXIO4SK2KSMUKJTQHMDDHBBFC7NGZZ6WLVOPKAG47GYPYAZCZZWH",
-        "contractId": "CCKTQNMBLXZXMWVR2WG4HDDUI3QGJU5LV5NTLFPCB72UITWE5TEDKM34",
+        "sourceAddress": "GDVRSXIO4SK2KSMUKJTQHMDDHBBFC7NGZZ6WLVOPKAG47GYPYAZCZR7G",
+        "contractId": "CCKTQNMBLXZXMWVR2WG4HDDUI3QGJU5LV5NTLFPCB72UITWE5TEDK7BT",
     }
     base.update(overrides)
     return base
@@ -919,13 +928,6 @@ class ProofRegistrationIdempotencyTest(unittest.TestCase):
 
     def setUp(self) -> None:
         self.client = app_module.app.test_client()
-        # This class runs many register requests against the shared module
-        # app; a shared in-memory limiter would rate-limit later tests.
-        self._limiter_patcher = patch.object(
-            app_module.app.extensions["limiter"], "enabled", False
-        )
-        self._limiter_patcher.start()
-        self.addCleanup(self._limiter_patcher.stop)
 
     # ------------------------------------------------------------------
     # make_idempotency_key unit tests
@@ -1106,7 +1108,7 @@ class ProofRegistrationIdempotencyTest(unittest.TestCase):
         response = self.client.post("/api/proofs/register", json=payload)
 
         self.assertEqual(response.status_code, 400)
-        self.assertIn("videoHash", response.get_json()["error"]["message"])
+        self.assertIn("videoHash", response.get_json()["error"])
 
     def test_register_invalid_video_hash_format_returns_400(self) -> None:
         payload = valid_register_payload(videoHash="not-hex")
@@ -1828,9 +1830,7 @@ class JobDownloadRangeAndETagTest(unittest.TestCase):
             # 1. Non-existent job -> 404
             resp = client.get("/api/jobs/9999/download")
             self.assertEqual(resp.status_code, 404)
-            body = resp.get_json()
-            self.assertEqual(body["error"], "Job not found")
-            self.assertIn("request_id", body)
+            self.assertEqual(resp.get_json(), {"error": "Job not found"})
 
             # 2. Non-embed job type -> 400
             db._JOBS[201] = {
@@ -1841,7 +1841,7 @@ class JobDownloadRangeAndETagTest(unittest.TestCase):
             }
             resp = client.get("/api/jobs/201/download")
             self.assertEqual(resp.status_code, 400)
-            self.assertEqual(resp.get_json()["error"], "No output available for download")
+            self.assertEqual(resp.get_json(), {"error": "No output available for download"})
 
             # 3. Pending job -> 400
             db._JOBS[202] = {
@@ -1852,7 +1852,7 @@ class JobDownloadRangeAndETagTest(unittest.TestCase):
             }
             resp = client.get("/api/jobs/202/download")
             self.assertEqual(resp.status_code, 400)
-            self.assertEqual(resp.get_json()["error"], "No output available for download")
+            self.assertEqual(resp.get_json(), {"error": "No output available for download"})
 
             # 4. Failed job -> 400
             db._JOBS[203] = {
@@ -1863,7 +1863,7 @@ class JobDownloadRangeAndETagTest(unittest.TestCase):
             }
             resp = client.get("/api/jobs/203/download")
             self.assertEqual(resp.status_code, 400)
-            self.assertEqual(resp.get_json()["error"], "No output available for download")
+            self.assertEqual(resp.get_json(), {"error": "No output available for download"})
 
             # 5. Completed job but output file missing -> 404
             db._JOBS[204] = {
@@ -1876,8 +1876,8 @@ class JobDownloadRangeAndETagTest(unittest.TestCase):
             if missing_out.exists():
                 missing_out.unlink()
             resp = client.get("/api/jobs/204/download")
-            self.assertEqual(resp.status_code, 410)
-            self.assertEqual(resp.get_json()["error"]["message"], "Job output has been purged")
+            self.assertEqual(resp.status_code, 404)
+            self.assertEqual(resp.get_json(), {"error": "Output file missing"})
 
 
 if __name__ == "__main__":

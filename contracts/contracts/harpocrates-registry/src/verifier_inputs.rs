@@ -849,7 +849,6 @@ mod constant_time_tests {
     }
 }
 
-
 #[cfg(test)]
 mod compatibility_descriptor_tests {
     use super::*;
@@ -864,8 +863,14 @@ mod compatibility_descriptor_tests {
         assert_eq!(sw1.codec_id, CODEC_ID);
         assert_eq!(sw1.verifier_input_version, VERIFIER_INPUT_VERSION_V1);
         assert_eq!(sw1.circuit_version, 1);
-        assert_eq!(sw1.public_inputs_len, SILENT_WITNESS_PUBLIC_INPUTS_LEN as u32);
-        assert_eq!(sw1.supported_critical_fields, CRITICAL_FIELDS_SILENT_WITNESS_V1);
+        assert_eq!(
+            sw1.public_inputs_len,
+            SILENT_WITNESS_PUBLIC_INPUTS_LEN as u32
+        );
+        assert_eq!(
+            sw1.supported_critical_fields,
+            CRITICAL_FIELDS_SILENT_WITNESS_V1
+        );
 
         let rv1 = schema_entry_by_id(2).expect("revocation_witness/v1 must exist");
         assert_eq!(rv1.schema_name, SCHEMA_REVOCATION_WITNESS);
@@ -887,7 +892,10 @@ mod compatibility_descriptor_tests {
             sw2.public_inputs_len,
             SILENT_WITNESS_V2_PUBLIC_INPUTS_LEN as u32
         );
-        assert_eq!(sw2.supported_critical_fields, CRITICAL_FIELDS_SILENT_WITNESS_V2);
+        assert_eq!(
+            sw2.supported_critical_fields,
+            CRITICAL_FIELDS_SILENT_WITNESS_V2
+        );
 
         assert!(schema_entry_by_id(0).is_none());
         assert!(schema_entry_by_id(4).is_none());

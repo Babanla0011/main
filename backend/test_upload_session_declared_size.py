@@ -203,25 +203,15 @@ class TestUploadSessionDeclaredSize(unittest.TestCase):
             self.assertNotIn("total uploaded", body.get("error", ""))
 
     def test_declared_size_persists_across_requests(self):
-        """Declared size should persist in session metadata file."""
-        import tempfile
-        from pathlib import Path
-
+        """Declared size is bound to the (encrypted) session manifest and survives requests."""
         session_id = self._create_session()
 
-        # Upload with declared size
         response = self._upload_chunk(session_id, 0, b"chunk0", declared_size=100)
         self.assertEqual(response.status_code, 200)
 
-        # Check metadata file exists
-        session_dir = Path(tempfile.gettempdir()) / f"harpocrates-session-{session_id}"
-        metadata_path = session_dir / "session.json"
-        self.assertTrue(metadata_path.exists())
-
-        with metadata_path.open("r") as f:
-            meta = json.load(f)
-        self.assertEqual(meta["declared_size"], 100)
-        self.assertEqual(meta["total_uploaded"], 6)
+        progress = self.client.get(f"/api/stego/upload-session/{session_id}").get_json()
+        self.assertEqual(progress["expectedSize"], 100)
+        self.assertEqual(progress["totalBytes"], 6)
 
 
 if __name__ == "__main__":

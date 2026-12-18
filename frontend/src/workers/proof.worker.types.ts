@@ -1,3 +1,23 @@
+export const PROOF_WORKER_PROTOCOL_VERSION = 1 as const;
+
+export type ProofWorkerProtocolVersion = typeof PROOF_WORKER_PROTOCOL_VERSION;
+
+export type WorkerProtocolVersionCheckResult =
+  | {
+      readonly compatible: true;
+      readonly protocolVersion: number;
+      readonly reloadRequired: false;
+    }
+  | {
+      readonly compatible: false;
+      readonly code: 'PROTOCOL_VERSION_MISMATCH';
+      readonly expectedVersion: number;
+      readonly receivedVersion: number | null;
+      readonly reloadRequired: true;
+      readonly message: string;
+      readonly privacySafe: true;
+    };
+
 export interface WorkerOwnershipToken {
   /** Monotonic generation of the worker/operation epoch. */
   generation: number;
@@ -7,7 +27,12 @@ export interface WorkerOwnershipToken {
 
 export interface StaleMessageRejection {
   accepted: false;
-  reason: 'stale_generation' | 'cancelled' | 'unowned_operation' | 'not_initialized';
+  reason:
+    | 'stale_generation'
+    | 'cancelled'
+    | 'unowned_operation'
+    | 'not_initialized'
+    | 'protocol_version_mismatch';
   expectedGeneration: number;
   receivedGeneration?: number;
 }
@@ -57,6 +82,7 @@ export interface ProofWorkerMessage {
 }
 
 export interface ProofWorkerResponse {
+  protocolVersion?: number;
   type: 'success' | 'error' | 'status' | 'progress' | 'teardown_ack';
   id?: string;
   generation?: number;

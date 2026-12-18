@@ -99,7 +99,8 @@ def _signature(source: str) -> tuple[list[dict[str, str]], str | None]:
             }
         )
 
-    return_type_match = re.search(r"\s*->\s*(.+?)\s*\{", source[end:], re.DOTALL)
+    # Anchor at the closing paren of main so later helpers' return types are ignored.
+    return_type_match = re.match(r"\s*->\s*([^{]+?)\s*\{", source[end:])
     return_type = return_type_match.group(1).strip() if return_type_match else None
     return parsed, return_type
 
@@ -195,7 +196,8 @@ def compare_descriptors(expected: dict[str, Any], actual: dict[str, Any]) -> lis
     findings: list[str] = []
     expected_digest = descriptor_digest(expected)
     actual_digest = actual.get("descriptor_sha256")
-    if actual_digest != expected_digest:
+    # The stored digest must match both the generated statement and the descriptor's own content.
+    if actual_digest != expected_digest or actual_digest != descriptor_digest(actual):
         findings.append("descriptor digest is invalid")
 
     if expected != actual:

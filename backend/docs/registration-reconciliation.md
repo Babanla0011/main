@@ -71,9 +71,8 @@ registration. Requests from other identities receive HTTP 403.
 - Omit `txHash` to batch-reconcile pending rows (max 50).
 - Batch responses report `summary.selected` (rows chosen for this call),
   `summary.processed` (rows whose reconciliation outcome was applied or
-  attempted to completion), `summary.deferred` (selected-eligible rows left
-  for a later call, e.g. due to `limit` or a transient Horizon error), and
-  `summary.error` (rows that failed reconciliation without writing durable state).
+  attempted to completion), and `summary.deferred` (selected-eligible rows left
+  for a later call, e.g. due to `limit` or a transient Horizon error).
 - Batch responses include `batch.complete` (`true` when the selected batch was
   fully processed with nothing deferred) and `backlog.complete` (`true` only when
   no pending rows remain eligible after this call). A complete batch does not
@@ -94,8 +93,6 @@ registration. Requests from other identities receive HTTP 403.
   above.
 - Horizon dependency failures return HTTP 503 for single-hash calls and are
   counted under `summary.error` for batch calls without writing durable state.
-- Horizon failures during batch reconciliation are classified as `unknown` in the
-  timeline and never promoted to `rejected`, so fail-closed verification is preserved.
 - A provider outage (all Horizon endpoints unavailable / RPC unreachable) is an
   operational condition, not evidence invalidity. The pending registration intent
   is preserved (`tx_status` stays `pending`, no `failed` or `missing` is recorded)
@@ -103,14 +100,14 @@ registration. Requests from other identities receive HTTP 403.
   `retryable: true`) rather than a verdict on the transaction. Callers should retry
   with backoff; a `missing` status is only ever set when Horizon positively reports
   the transaction absent while reachable.
+- Horizon failures during batch reconciliation are classified as `unknown` in the
+  timeline and never promoted to `rejected`, so fail-closed verification is preserved.
 
 `GET /api/proofs/{txHash}/timeline`
 
 Returns the bounded timeline of observation and transition records for the
 registration, each tagged with `submitted`, `confirmed`, `rejected`, or
-`unknown`. At most 20 records are returned, newest first. Only the authorized
-owner of the registration may call this endpoint; other identities receive
-HTTP 403.
+`unknown`. Only the authorized owner of the registration may call this endpoint.
 
 ## Worker integration
 

@@ -16,7 +16,7 @@ destination artifact is retained.
 | Session commit | Chunk files are concatenated with the same bounded reader (`hash_paths_concat`) |
 | Streaming trigger | Multipart bodies larger than `UPLOAD_STREAM_THRESHOLD_BYTES` (default 1 MiB) wrap `FileStorage` |
 | Session expiry | Sessions exceeding `UPLOAD_SESSION_TTL_SECONDS` expire and return 410 `GONE` on further chunk/commit actions |
-| Worker protection | Sessions actively referenced by in-flight worker requests are never purged during retention runs |
+| Worker protection | Sessions with an active writer (in this or another process) are never purged during retention runs |
 
 ## Configuration
 
@@ -30,23 +30,20 @@ destination artifact is retained.
 
 ## Upload Session Expiry and Operator Retention
 
-Upload sessions create an isolated staging directory under `UPLOAD_TEMP_DIR` (or the system temporary directory) prefixed with `harpocrates-session-`. Each session directory tracks metadata (`.session_meta`) recording timestamps for creation, last touch, and active configuration.
+Encrypted upload sessions live under `UPLOAD_TEMP_DIR` (or the system temporary directory) as `harpocrates-session-<id>/`, with an atomic `manifest.json` that records `created_at` and `updated_at` (refreshed on every chunk).
 
 ### Session Lifecycle & Expiry
-1. **Creation**: `POST /api/upload-session` generates a UUID session ID and initializes the session directory with `.session_meta`.
-2. **Chunk Ingestion**: `POST /api/upload-chunk/<session_id>` touches `.session_meta` upon receiving valid chunks. If the session has already expired, HTTP 410 `GONE` (`UPLOAD_SESSION_EXPIRED`) is returned.
-3. **Commit**: `POST /api/upload-session/<session_id>/commit` reassembles chunks. Expired sessions are rejected with HTTP 410 `GONE`.
+1. **Creation**: `POST /api/stego/upload-session` creates the session and its manifest.
+2. **Expiry**: a session expires `UPLOAD_SESSION_TTL_SECONDS` after creation (`0` disables expiry). Once the caller has passed the session token / owner check, chunk (`PUT /api/stego/upload-session/<id>/chunk/<n>`), progress, cancel and commit requests on an expired session return HTTP 410 with code `GONE`, and the session's files are removed. Unauthenticated callers still get 401/403, so expiry state is not disclosed to them.
+3. **Cancellation handles** for expired sessions are evicted when their files are removed.
 
-### Active Worker Protection
-The `AdmissionController` tracks active worker references for in-flight requests on upload sessions. When chunks are being received or sessions are being committed:
-- An active reference is acquired before chunk storage/assembly and released upon completion.
-- Retention preview and purge operations check `admission_controller.is_session_active(session_id)` and **strictly skip** any active session. Chunks and directories currently being read or written by active workers are never deleted.
+### Active Writer Protection
+Every chunk write, assembly and commit embed runs inside the session's writer context, which also drops a `.writer-*` marker file in the session directory. Expiry and retention sweeps skip any session with an active writer, both in-process (via the store's cancellation handle) and from another process such as `manage.py` (via the marker). Markers older than the TTL are treated as left behind by a crashed process. Because expiry never runs while a writer is active, no admission ticket is held when a session is removed; tickets are always released by the request that owns them.
 
 ### Operator Retention Preview & Purge
-Operators can preview and clean up expired upload session storage using `manage.py retention`:
-- **Bounded Scanning**: Scans are capped to `--session-limit` (default: 500) sessions to prevent unbound filesystem operations or memory spikes.
-- **Dry Run**: `python manage.py retention --dry-run` reports `total_sessions_scanned`, `expired_sessions_count`, `active_worker_sessions_skipped`, `reclaimable_bytes`, and detailed per-session preview records without modifying disk state.
-- **Purge Run**: `python manage.py retention --run` safely removes expired, non-active session directories and reclaims disk space.
+- **Bounded scanning**: at most `--session-limit` (default 500, max 5000) session directories are scanned.
+- **Dry run**: `python manage.py retention --dry-run` lists expired sessions (`session_id`, `age_seconds`, `chunk_count`, `reclaimable_bytes`) plus totals, without modifying disk state. Owners, tokens and key material are never read into the preview.
+- **Purge run**: `python manage.py retention --run` removes expired, idle session directories and reports `deleted`, `reclaimed_bytes` and `active_skipped`.
 
 ## Trust boundary, privacy, migration, rollback
 

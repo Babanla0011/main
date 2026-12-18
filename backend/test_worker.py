@@ -42,6 +42,7 @@ def _write_text(storage, job_id, name, content):
     return str(path)
 
 
+
 def _write_bytes(storage, job_id, name, content):
     path = Path(storage.get_job_input_path(job_id, name))
     path.parent.mkdir(parents=True, exist_ok=True)

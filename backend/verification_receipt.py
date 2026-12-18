@@ -1,8 +1,8 @@
 """Validation and offline verification for the canonical verification-receipt contract.
 
-The frontend owns receipt versioning and signing. The backend only returns the
-same unsigned input shape, so there is one protocol contract and no second
-backend-specific receipt envelope.
+The frontend and CLI own receipt signing. The backend returns the same unsigned
+input shape and provides deterministic canonicalization and offline verification
+helpers so backend and CLI share one protocol contract.
 
 Public signing-key history is served as read-only metadata: each entry carries a
 key identifier, the public key, and a validity interval. Private signing keys
@@ -16,6 +16,9 @@ import json
 import re
 from datetime import datetime, timezone
 from typing import Any, Iterable, Literal, Mapping, TypedDict
+
+# Upper bound on how many key-history entries a single response may carry.
+MAX_KEY_HISTORY_ENTRIES = 100
 
 try:
     from time_attestation import (
@@ -31,9 +34,6 @@ except ImportError:  # pragma: no cover - package layout fallback
         decode_time_attestation,
         encode_time_attestation,
     )
-
-# Upper bound on how many key-history entries a single response may carry.
-MAX_KEY_HISTORY_ENTRIES = 100
 
 
 DiffCategory = Literal["evidence", "trust", "revocation", "chain", "presentation"]
@@ -95,6 +95,17 @@ class VerificationReceiptInput(TypedDict):
     verifierVersion: str
 
 
+# Receipt metadata extensions are keyed by name. A key prefixed with "critical:"
+# marks an extension the verifier MUST understand; unknown critical extensions
+# cause the receipt to be rejected (fail closed). Non-critical (optional)
+# extensions are preserved verbatim so they survive round trips.
+CRITICAL_EXTENSION_PREFIX = "critical:"
+
+# Critical extensions this verifier implements. Empty today: any critical
+# extension is unsupported and must be rejected.
+SUPPORTED_CRITICAL_EXTENSIONS: frozenset[str] = frozenset()
+
+
 class SigningKeyRecord(TypedDict):
     """Public metadata for one historical receipt signing key."""
 
@@ -133,7 +144,7 @@ def build_verification_receipt(
     """
 
     timestamp = _iso_timestamp(verified_at, "verifiedAt") if verified_at is not None else datetime.now(timezone.utc).isoformat()
-    return {
+    receipt: VerificationReceiptInput = {
         "result": result,
         "verifiedAt": timestamp,
         "proofId": _hex32(context.get("proofId"), "proofId"),
@@ -210,6 +221,14 @@ def _extensions(value: object) -> dict[str, object]:
         return {}
     if not isinstance(value, Mapping):
         raise ValueError("extensions must be a mapping or null")
+    # Also honour a "critical" list naming extensions the verifier MUST understand.
+    critical = value.get("critical")
+    if critical is not None:
+        if not isinstance(critical, list) or not all(isinstance(n, str) for n in critical):
+            raise ValueError("extensions.critical must be a list of extension names")
+        for name in critical:
+            if name not in SUPPORTED_CRITICAL_EXTENSIONS:
+                raise ValueError(f"unsupported critical extension: {name}")
     preserved: dict[str, object] = {}
     for key, item in value.items():
         if not isinstance(key, str) or not key.strip():

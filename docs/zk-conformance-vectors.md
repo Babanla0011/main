@@ -408,7 +408,7 @@ clients and operators can pre-flight accepted schemas, verifier-input codec
 versions, active circuit-version bounds, proof-blob size bounds, and supported
 critical fields without touching private witness state:
 
-- `get_proof_statement_compatibility() -> ProofStatementCompatibilityDescriptor`
+- `get_proof_stmt_compatibility() -> ProofStatementCompatibilityDescriptor`
   - Reports `descriptor_version` (`1`), `min_verifier_input_version` (`1`,
     `hpx-vi/1`), `max_verifier_input_version` (`2`, `hpx-vi/2`), the active
     verifier's `min_circuit_version` / `max_circuit_version` window,
@@ -419,7 +419,7 @@ critical fields without touching private witness state:
     - `schema_id = 1` (`silent_witness/v1`): `verifier_input_version = 1`, `circuit_version = 1`, `public_inputs_len = 160`
     - `schema_id = 2` (`revocation_witness/v1`): `verifier_input_version = 1`, `circuit_version = 1`, `public_inputs_len = 128`
     - `schema_id = 3` (`silent_witness/v2`): `verifier_input_version = 2`, `circuit_version = 2`, `public_inputs_len = 256`
-- `check_proof_statement_compatibility(schema_id, verifier_input_version, required_critical_fields) -> u32`
+- `check_proof_stmt_compatibility(schema_id, verifier_input_version, required_critical_fields) -> u32`
   - Returns `0` (`ACCEPTED_CODE`) when compatible, or fails closed with a
     stable numeric `RejectCode`:
     - `9` (`unknown_schema`) for an unrecognized `schema_id`

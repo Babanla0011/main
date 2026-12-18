@@ -12,7 +12,6 @@ from register_auth import ScopedKey, parse_scoped_keys
 @dataclass(frozen=True)
 class AppConfig:
     app_env: str
-
     def redacted_summary(self) -> dict[str, Any]:
         """Return a dict representation of the config where secret fields are redacted.
         Secret fields (API keys, endpoints, tokens) are replaced with a boolean indicating
@@ -31,7 +30,6 @@ class AppConfig:
             if field in raw:
                 raw[field] = raw[field] is not None
         return raw
-
     cors_origins: list[str]
     max_content_length: int
     max_video_bytes: int
@@ -85,6 +83,9 @@ class AppConfig:
     # Owner-scoped credentials: each key may only register its own sourceAddress.
     register_scoped_keys: tuple[ScopedKey, ...] = ()
     job_file_ttl_seconds: int = 86_400
+    # Processing deadlines; 0 disables each one (the default, today's behaviour).
+    job_queue_ttl_seconds: int = 0
+    job_execution_timeout_seconds: int = 0
     retention_blob_gc_enabled: bool = False
     retention_unreferenced_blobs_enabled: bool = False
     retention_dry_run: bool = False
@@ -94,10 +95,16 @@ class AppConfig:
     # This limits the total temporary disk space a single tenant can reserve
     # for in-flight uploads.
     upload_temp_budget_bytes: int | None = None
-    job_execution_timeout_seconds: int = 0
-    job_queue_ttl_seconds: int = 0
+    # Index rebuild dry-run: build a temporary projection and report diffs only.
+    index_rebuild_dry_run_enabled: bool = False
+    index_rebuild_dry_run_max_events: int = 100_000
+    # Public receipt signing-key history: bounded number of entries served by the
+    # read-only key-history endpoint. Public keys only; never private material.
+    receipt_key_history_max_entries: int = 100
+
+    registration_reconcile_state_dir: str = ""
+    stellar_network_passphrase: str = ""
     upload_session_ttl_seconds: int = 3600
-    max_batch_size: int = 100
 
 
 
@@ -175,15 +182,27 @@ def load_config() -> AppConfig:
         external_fetch_max_response_bytes=_int_env("EXTERNAL_FETCH_MAX_RESPONSE_BYTES", 65_536),
         register_scoped_keys=parse_scoped_keys(_str_env("REGISTER_SCOPED_KEYS")),
         job_file_ttl_seconds=_job_file_ttl_env(),
+        job_queue_ttl_seconds=_job_file_ttl_env(
+            "HARPOCRATES_JOB_QUEUE_TTL_SECONDS", JOB_QUEUE_TTL_SECONDS_DEFAULT
+        ),
+        job_execution_timeout_seconds=_job_file_ttl_env(
+            "HARPOCRATES_JOB_EXECUTION_TIMEOUT_SECONDS", JOB_EXECUTION_TIMEOUT_SECONDS_DEFAULT
+        ),
         retention_blob_gc_enabled=_blob_gc_enabled_env(),
         retention_unreferenced_blobs_enabled=_blob_gc_enabled_env(),
         retention_dry_run=_bool_env("HARPOCRATES_RETENTION_DRY_RUN", False),
         upload_max_bytes=_optional_nonnegative_int_env("UPLOAD_MAX_BYTES"),
+        registration_reconcile_state_dir=_str_env("HARPOCRATES_REGISTRATION_RECONCILE_DIR") or "",
+        stellar_network_passphrase=(
+            _str_env("STELLAR_NETWORK_PASSPHRASE")
+            or _str_env("HARPOCRATES_NETWORK_PASSPHRASE")
+            or ""
+        ),
         upload_temp_budget_bytes=_optional_nonnegative_int_env("UPLOAD_TEMP_BUDGET_BYTES"),
-        job_queue_ttl_seconds=_job_file_ttl_env("HARPOCRATES_JOB_QUEUE_TTL_SECONDS", JOB_QUEUE_TTL_SECONDS_DEFAULT),
-        job_execution_timeout_seconds=_job_file_ttl_env("HARPOCRATES_JOB_EXECUTION_TIMEOUT_SECONDS", JOB_EXECUTION_TIMEOUT_SECONDS_DEFAULT),
+        index_rebuild_dry_run_enabled=_bool_env("INDEX_REBUILD_DRY_RUN_ENABLED", False),
+        index_rebuild_dry_run_max_events=_int_env("INDEX_REBUILD_DRY_RUN_MAX_EVENTS", 100_000),
+        receipt_key_history_max_entries=_int_env("RECEIPT_KEY_HISTORY_MAX_ENTRIES", 100),
         upload_session_ttl_seconds=_upload_session_ttl_env(),
-        max_batch_size=_int_env("MAX_BATCH_SIZE", 100),
     )
 
 
@@ -308,10 +327,7 @@ RETENTION_BATCH_SIZE_DEFAULT = 100
 RETENTION_BATCH_SIZE_MAX = 5000
 
 
-def _retention_batch_size_env(
-    name: str = "HARPOCRATES_RETENTION_BATCH_SIZE",
-    default: int = RETENTION_BATCH_SIZE_DEFAULT,
-) -> int:
+def _retention_batch_size_env(name: str = "HARPOCRATES_RETENTION_BATCH_SIZE", default: int = RETENTION_BATCH_SIZE_DEFAULT) -> int:
     """Load HARPOCRATES_RETENTION_BATCH_SIZE clamped to the 1..5000 range."""
     raw = os.getenv(name)
     if raw is None or not raw.strip():
@@ -324,13 +340,21 @@ def _retention_batch_size_env(
 
 
 JOB_FILE_TTL_SECONDS_DEFAULT = 86_400
+# Queue expiry (time a job may wait as ``pending``) and execution timeout (time a
+# leased job may run) are separate limits. 0 disables a limit.
+JOB_QUEUE_TTL_SECONDS_DEFAULT = 0
+JOB_EXECUTION_TIMEOUT_SECONDS_DEFAULT = 0
 
 
 def _job_file_ttl_env(
     name: str = "HARPOCRATES_JOB_FILE_TTL_SECONDS",
     default: int = JOB_FILE_TTL_SECONDS_DEFAULT,
 ) -> int:
-    """Load HARPOCRATES_JOB_FILE_TTL_SECONDS (default 24h = 86400s)."""
+    """Load a non-negative integer seconds setting.
+
+    Defaults to HARPOCRATES_JOB_FILE_TTL_SECONDS (24h = 86400s); also used for
+    HARPOCRATES_JOB_QUEUE_TTL_SECONDS and HARPOCRATES_JOB_EXECUTION_TIMEOUT_SECONDS.
+    """
     raw = os.getenv(name)
     if raw is None or not raw.strip():
         return default
@@ -356,10 +380,7 @@ def _blob_gc_enabled_env() -> bool:
             return val.strip().lower() in {"1", "true", "yes", "on"}
     return False
 
-# Queue expiry (time a job may wait as ``pending``) and execution timeout (time a
-# leased job may run) are separate limits. 0 disables a limit.
-JOB_QUEUE_TTL_SECONDS_DEFAULT = 0
-JOB_EXECUTION_TIMEOUT_SECONDS_DEFAULT = 0
+
 UPLOAD_SESSION_TTL_SECONDS_DEFAULT = 3600
 
 

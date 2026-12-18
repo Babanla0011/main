@@ -10,6 +10,7 @@ import {
   assertProofWorkerMemoryBudget,
   browserArtifactByteLimit,
   byteLengthOfProofWorkerValue,
+  inspectProofWorkerArtifactMetadata,
   evaluateProofWorkerResourceAdmission,
   readBoundedCircuitArtifact,
 } from './proofWorkerMemory'
@@ -146,6 +147,93 @@ describe('proof worker memory limits', () => {
     await expect(
       readBoundedCircuitArtifact(response, '/noir/test.json', 64),
     ).rejects.toThrowError(new CircuitInputError('circuit_load_failed'))
+  })
+})
+
+describe('proof worker resource admission decisions', () => {
+  it('admits multithreaded proving and clamps threads to 8 when resources are healthy', () => {
+    const decision = evaluateProofWorkerResourceAdmission({
+      usage: {
+        witnessBytes: PROOF_WORKER_MEMORY_LIMITS.maxWitnessBytes,
+        proofBytes: PROOF_WORKER_MEMORY_LIMITS.maxProofBytes,
+        publicInputBytes: PROOF_WORKER_MEMORY_LIMITS.maxPublicInputBytes,
+      },
+      crossOriginIsolated: true,
+      hardwareConcurrency: 16,
+      deviceMemoryGB: 8,
+      activeTasks: 0,
+      maxConcurrentTasks: 1,
+    })
+
+    expect(decision.admitted).toBe(true)
+    expect(decision.mode).toBe('multithreaded')
+    expect(decision.fallbackApplied).toBe(false)
+    expect(decision.reasonCodes).toEqual(['admitted'])
+    expect(decision.threads.admitted).toBe(8)
+    expect(decision.threads.fallbackSingleThread).toBe(false)
+    expect(decision.memory.admitted).toBe(true)
+    expect(decision.concurrency.admitted).toBe(true)
+    expect(decision.concurrency.availableSlots).toBe(1)
+    expect(decision.summary).toContain('Multithreaded WASM proving admitted with 8 threads.')
+  })
+
+  it('preserves a safe single-threaded fallback when not cross-origin isolated', () => {
+    const decision = evaluateProofWorkerResourceAdmission({
+      crossOriginIsolated: false,
+      hardwareConcurrency: 8,
+      deviceMemoryGB: 8,
+      activeTasks: 0,
+      maxConcurrentTasks: 1,
+    })
+
+    expect(decision.admitted).toBe(true)
+    expect(decision.mode).toBe('single-threaded-fallback')
+    expect(decision.fallbackApplied).toBe(true)
+    expect(decision.reasonCodes).toEqual(['fallback_single_thread_not_isolated'])
+    expect(decision.threads.admitted).toBe(1)
+    expect(decision.threads.fallbackSingleThread).toBe(true)
+    expect(decision.threads.detail).toContain('Cross-origin isolation unavailable')
+  })
+
+  it('preserves a safe single-threaded fallback on memory-constrained browsers', () => {
+    const decision = evaluateProofWorkerResourceAdmission({
+      crossOriginIsolated: true,
+      hardwareConcurrency: 8,
+      deviceMemoryGB: 2,
+      activeTasks: 0,
+      maxConcurrentTasks: 1,
+    })
+
+    expect(decision.admitted).toBe(true)
+    expect(decision.mode).toBe('single-threaded-fallback')
+    expect(decision.fallbackApplied).toBe(true)
+    expect(decision.reasonCodes).toEqual(['fallback_single_thread_memory_constrained'])
+    expect(decision.memory.constrained).toBe(true)
+    expect(decision.threads.admitted).toBe(1)
+  })
+
+  it('rejects when memory budget or concurrency limit is exceeded', () => {
+    const decision = evaluateProofWorkerResourceAdmission({
+      usage: {
+        witnessBytes: PROOF_WORKER_MEMORY_LIMITS.maxWitnessBytes + 1,
+      },
+      crossOriginIsolated: true,
+      hardwareConcurrency: 4,
+      activeTasks: 1,
+      maxConcurrentTasks: 1,
+    })
+
+    expect(decision.admitted).toBe(false)
+    expect(decision.mode).toBe('rejected')
+    expect(decision.fallbackApplied).toBe(false)
+    expect(decision.reasonCodes).toEqual([
+      'memory_budget_exceeded',
+      'concurrency_limit_reached',
+    ])
+    expect(decision.memory.admitted).toBe(false)
+    expect(decision.concurrency.admitted).toBe(false)
+    expect(decision.concurrency.availableSlots).toBe(0)
+    expect(decision.threads.admitted).toBe(0)
   })
 })
 

@@ -336,3 +336,239 @@ def evaluate_layers(manifest: dict[str, Any]) -> list[dict[str, Any]]:
         ),
     ]
     layers.append(
+        {
+            "name": "registry",
+            "version": components["registry"]["version"],
+            "api_version": components["registry"].get("api_version"),
+            "sources": _layer_sources("registry"),
+            "checks": registry_checks,
+            "status": "compatible" if all(c["status"] == "pass" for c in registry_checks) else "incompatible",
+        }
+    )
+
+    return layers
+
+
+def evaluate_cross_layer(manifest: dict[str, Any], layers: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    components = manifest["components"]
+    circuit_proof = str(components["circuit"].get("proof_system") or "")
+    verifier_proof = str(components["verifier"].get("proof_system") or "")
+    compatibility = manifest.get("compatibility") or {}
+
+    artifact_checks: list[str] = []
+    for artifact in manifest.get("artifacts") or []:
+        if not isinstance(artifact, dict):
+            artifact_checks.append("invalid artifact entry")
+            continue
+        rel = str(artifact.get("path") or "")
+        expected = str(artifact.get("sha256") or "")
+        path = ROOT / rel
+        if not path.is_file():
+            artifact_checks.append(f"missing:{rel}")
+            continue
+        if path.stat().st_size > MAX_SOURCE_BYTES and not rel.endswith((".json", ".nr", ".rs", ".py", ".ts", ".toml")):
+            # Large binary artifacts are still hashed; bound only pathological sizes via release_guard.
+            pass
+        actual = sha256_file(path)
+        if actual != expected:
+            artifact_checks.append(f"mismatch:{rel}")
+
+    cross = [
+        _check(
+            "circuit_verifier_proof_system",
+            circuit_proof == verifier_proof and bool(circuit_proof),
+            f"circuit={circuit_proof} verifier={verifier_proof}",
+        ),
+        _check(
+            "frontend_registry_contract_interface",
+            components["frontend"].get("contract_interface_version")
+            == components["registry"].get("contract_interface_version")
+            == 1,
+            "contract_interface_version=1",
+        ),
+        _check(
+            "metadata_version",
+            compatibility.get("metadata_version") == 1,
+            str(compatibility.get("metadata_version")),
+        ),
+        _check(
+            "proof_public_inputs_version",
+            compatibility.get("proof_public_inputs_version") == 1,
+            str(compatibility.get("proof_public_inputs_version")),
+        ),
+        _check(
+            "all_layers_present",
+            {layer["name"] for layer in layers} == set(LAYERS),
+            ",".join(sorted(layer["name"] for layer in layers)),
+        ),
+        _check(
+            "artifact_digests",
+            not artifact_checks,
+            "ok" if not artifact_checks else "; ".join(artifact_checks[:12]),
+        ),
+    ]
+    return cross
+
+
+def build_report(manifest_path: Path = DEFAULT_MANIFEST) -> dict[str, Any]:
+    if not manifest_path.is_file():
+        raise ReportError(f"manifest not found: {manifest_path}")
+    manifest = read_json_bounded(manifest_path)
+    for key in ("release_id", "network", "protocol", "components", "compatibility", "artifacts"):
+        if key not in manifest:
+            raise ReportError(f"manifest missing required field '{key}'")
+    if set(manifest["components"]) != set(LAYERS):
+        raise ReportError("manifest.components must contain exactly the five release layers")
+
+    layers = evaluate_layers(manifest)
+    cross = evaluate_cross_layer(manifest, layers)
+    version_ok = all(layer["status"] == "compatible" for layer in layers) and all(
+        item["status"] == "pass" for item in cross if item["id"] != "artifact_digests"
+    )
+    artifacts_ok = next(item["status"] == "pass" for item in cross if item["id"] == "artifact_digests")
+    if version_ok and artifacts_ok:
+        status = "compatible"
+    elif version_ok:
+        status = "version_compatible_digest_drift"
+    else:
+        status = "incompatible"
+
+    return {
+        "format": FORMAT,
+        "schema_version": SCHEMA_VERSION,
+        "generated_by": "devx/compatibility_report.py",
+        "generated_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "release_id": manifest["release_id"],
+        "network": manifest["network"],
+        "protocol": manifest["protocol"],
+        "compatibility": manifest["compatibility"],
+        "status": status,
+        "layers": layers,
+        "cross_layer": cross,
+        "privacy": {
+            "includes_private_material": False,
+            "note": (
+                "Report contains only public release identity, versions, "
+                "interface bindings, and check outcomes."
+            ),
+        },
+        "migration": (manifest.get("compatibility") or {}).get("migration"),
+        "threat_model_notes": (
+            "Cross-layer disagreement on proof system, crypto domain, metadata "
+            "version, or contract interface is treated as a fail-closed boundary "
+            "violation. Operators must not mix layers from different release_id bundles."
+        ),
+        "rollback": (
+            "Redeploy the previous immutable release_id bundle in full. Do not "
+            "roll back a single layer independently."
+        ),
+    }
+
+
+def validate_report(report: dict[str, Any]) -> None:
+    if report.get("format") != FORMAT:
+        raise ReportError("report.format is invalid")
+    if report.get("schema_version") != SCHEMA_VERSION:
+        raise ReportError("report.schema_version must be 1")
+    if report.get("status") not in {
+        "compatible",
+        "version_compatible_digest_drift",
+        "incompatible",
+    }:
+        raise ReportError("report.status is invalid")
+    if not isinstance(report.get("layers"), list) or len(report["layers"]) != 5:
+        raise ReportError("report.layers must list all five layers")
+    _reject_sensitive_keys(report, "report")
+    encoded = canonical_json(report).encode("utf-8")
+    if len(encoded) > MAX_REPORT_BYTES:
+        raise ReportError("report exceeds the 256 KiB limit")
+
+
+def write_report(report: dict[str, Any], output: Path) -> None:
+    validate_report(report)
+    # Stabilize published artifact: drop volatile timestamp for byte-stable commits
+    # when callers ask for a checked-in snapshot via --write --stable.
+    output.parent.mkdir(parents=True, exist_ok=True)
+    output.write_text(canonical_json(report), encoding="utf-8")
+
+
+def stabilize(report: dict[str, Any]) -> dict[str, Any]:
+    """Return a copy suitable for committing (no volatile timestamp)."""
+    stable = json.loads(json.dumps(report))
+    stable.pop("generated_at", None)
+    stable["generated_at"] = "committed"
+    return stable
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        description="Publish or verify the Harpocrates cross-layer compatibility report"
+    )
+    parser.add_argument("--manifest", type=Path, default=DEFAULT_MANIFEST)
+    parser.add_argument("--output", type=Path, default=DEFAULT_REPORT)
+    parser.add_argument(
+        "--write",
+        action="store_true",
+        help="write the report JSON to --output",
+    )
+    parser.add_argument(
+        "--stable",
+        action="store_true",
+        help="replace generated_at with 'committed' for reproducible git snapshots",
+    )
+    parser.add_argument(
+        "--check",
+        action="store_true",
+        help="require version/protocol compatibility (digest drift allowed)",
+    )
+    parser.add_argument(
+        "--strict",
+        action="store_true",
+        help="require full compatibility including artifact digests",
+    )
+    parser.add_argument(
+        "--verify-existing",
+        action="store_true",
+        help="compare regenerated stable report to the file at --output",
+    )
+    args = parser.parse_args(argv)
+
+    try:
+        report = build_report(args.manifest.resolve())
+        if args.stable or args.write or args.verify_existing:
+            report = stabilize(report)
+        validate_report(report)
+
+        if args.verify_existing:
+            existing = read_json_bounded(args.output.resolve(), MAX_REPORT_BYTES)
+            # Compare without care for key order via canonical form
+            if canonical_json(existing) != canonical_json(report):
+                raise ReportError(
+                    f"checked-in report at {args.output} is stale; regenerate with --write --stable"
+                )
+
+        if args.write:
+            write_report(report, args.output.resolve())
+
+        print(canonical_json(report), end="")
+
+        if args.strict and report["status"] != "compatible":
+            print(
+                f"compatibility report strict check failed: status={report['status']}",
+                file=sys.stderr,
+            )
+            return 1
+        if args.check and report["status"] == "incompatible":
+            print(
+                f"compatibility report check failed: status={report['status']}",
+                file=sys.stderr,
+            )
+            return 1
+        return 0
+    except ReportError as exc:
+        print(f"compatibility report failed: {exc}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

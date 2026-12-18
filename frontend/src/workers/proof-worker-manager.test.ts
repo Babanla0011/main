@@ -1,7 +1,15 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { DEFAULT_TEARDOWN_TIMEOUT_MS, ProofWorkerManager } from './proof-worker-manager'
+import {
+  DEFAULT_TEARDOWN_TIMEOUT_MS,
+  ProofWorkerManager,
+  boundProofWorkerDiagnostic,
+  buildOfflineWorkerCapabilityReport,
+  PROOF_WORKER_DIAGNOSTIC_MAX_BYTES,
+} from './proof-worker-manager'
+import { PROOF_WORKER_MEMORY_LIMITS } from '../proofWorkerMemory'
 import { ProofWorkerLogger } from './proof-worker-logger'
 import type { ProofWorkerMessage, ProofWorkerResponse } from './proof.worker.types'
+import { PROOF_WORKER_PROTOCOL_VERSION } from './proof.worker.types'
 
 /**
  * `ProofWorkerManager` does not spawn a real worker yet: `init` only flips
@@ -432,6 +440,400 @@ describe('destroy', () => {
   })
 })
 
+describe('boundProofWorkerDiagnostic and telemetry forwarding', () => {
+  it('redacts witness-shaped values while retaining stable stage and error identifiers', () => {
+    const witnessHex = '0x' + 'ab'.repeat(32)
+    const fieldElement = '1234567890123456789012345678901234567890'
+    const bounded = boundProofWorkerDiagnostic({
+      level: 'error',
+      stage: 'generating_witness',
+      errorCode: 'PROOF_GENERATION_FAILED',
+      code: 'proof_worker_memory_exceeded',
+      id: 'msg_123',
+      message: `Witness execution failed for witness=${witnessHex} scalar=${fieldElement} evidence=${EVIDENCE} proof=${PROOF}`,
+      context: {
+        witness: [1n, 2n, 3n],
+        credentialSecret: 'super-secret-value',
+        rawBytes: new Uint8Array([1, 2, 3, 4]),
+        witnessVector: [11, 22, 33, 44, 55],
+        duration_ms: 42,
+      },
+    })
+
+    const serialized = JSON.stringify(bounded)
+    expect(bounded.stage).toBe('generating_witness')
+    expect(bounded.errorCode).toBe('PROOF_GENERATION_FAILED')
+    expect(bounded.code).toBe('proof_worker_memory_exceeded')
+    expect(bounded.id).toBe('msg_123')
+    expect(bounded.redactedWitnessValues).toBeGreaterThan(0)
+    expect(serialized).not.toContain(witnessHex)
+    expect(serialized).not.toContain(fieldElement)
+    expect(serialized).not.toContain(EVIDENCE)
+    expect(serialized).not.toContain(PROOF)
+    expect(serialized).not.toContain('super-secret-value')
+    expect(bounded.context?.duration_ms).toBe(42)
+  })
+
+  it('caps oversized diagnostic payloads to maxBytes while preserving stage and errorCode', () => {
+    const maxBytes = 256
+    const oversizedMessage = 'prover diagnostic failure: ' + 'x'.repeat(2000)
+    const bounded = boundProofWorkerDiagnostic(
+      {
+        level: 'error',
+        stage: 'proving',
+        errorCode: 'MEMORY_LIMIT_EXCEEDED',
+        message: oversizedMessage,
+        context: {
+          extra: 'y'.repeat(1000),
+        },
+      },
+      { maxBytes },
+    )
+
+    const serializedBytes = new TextEncoder().encode(JSON.stringify(bounded)).byteLength
+    expect(bounded.truncated).toBe(true)
+    expect(bounded.stage).toBe('proving')
+    expect(bounded.errorCode).toBe('MEMORY_LIMIT_EXCEEDED')
+    expect(bounded.context).toBeUndefined()
+    expect(serializedBytes).toBeLessThanOrEqual(maxBytes)
+    expect(bounded.byteLength).toBe(serializedBytes)
+  })
+
+  it('forwards bounded diagnostics to telemetry via ProofWorkerManager', () => {
+    const manager = createManager()
+    const emit = vi.fn()
+    const secretHex = 'deadbeef'.repeat(8)
+
+    const result = manager.forwardDiagnosticToTelemetry(
+      {
+        level: 'warn',
+        stage: 'verifying',
+        errorCode: 'TIMEOUT',
+        message: `Verification timed out with ${secretHex}`,
+        context: { proof: PROOF, retryable: true },
+      },
+      { maxBytes: PROOF_WORKER_DIAGNOSTIC_MAX_BYTES, emit },
+    )
+
+    expect(emit).toHaveBeenCalledTimes(1)
+    expect(emit).toHaveBeenCalledWith(
+      'warn',
+      'proof_worker.diagnostic',
+      expect.objectContaining({
+        stage: 'verifying',
+        errorCode: 'TIMEOUT',
+        truncated: false,
+      }),
+    )
+    const emittedJson = JSON.stringify(emit.mock.calls[0])
+    expect(emittedJson).not.toContain(secretHex)
+    expect(emittedJson).not.toContain(PROOF)
+    expect(result.byteLength).toBeLessThanOrEqual(PROOF_WORKER_DIAGNOSTIC_MAX_BYTES)
+  })
+})
+
+
+describe('protocol version compatibility', () => {
+  it('accepts the exact supported protocol version and rejects mismatched or non-integer versions without fallback parsing', async () => {
+    const {
+      PROOF_WORKER_PROTOCOL_VERSION,
+      validateWorkerProtocolVersion,
+    } = await import('./proof-worker-manager')
+
+    expect(validateWorkerProtocolVersion(PROOF_WORKER_PROTOCOL_VERSION)).toEqual({
+      compatible: true,
+      protocolVersion: PROOF_WORKER_PROTOCOL_VERSION,
+      reloadRequired: false,
+    })
+
+    // Mismatched integer versions (older/newer)
+    expect(validateWorkerProtocolVersion(PROOF_WORKER_PROTOCOL_VERSION + 1)).toMatchObject({
+      compatible: false,
+      code: 'PROTOCOL_VERSION_MISMATCH',
+      expectedVersion: PROOF_WORKER_PROTOCOL_VERSION,
+      receivedVersion: PROOF_WORKER_PROTOCOL_VERSION + 1,
+      reloadRequired: true,
+      privacySafe: true,
+    })
+
+    // Boundary & malformed inputs: must fail closed without coercing strings/floats/zero
+    for (const invalid of [undefined, null, 0, -1, 1.5, Number.NaN, '1', { version: 1 }]) {
+      expect(validateWorkerProtocolVersion(invalid)).toMatchObject({
+        compatible: false,
+        code: 'PROTOCOL_VERSION_MISMATCH',
+        expectedVersion: PROOF_WORKER_PROTOCOL_VERSION,
+        receivedVersion: null,
+        reloadRequired: true,
+        privacySafe: true,
+      })
+    }
+  })
+
+  it('fails before accepting transferred buffers and returns a reload-required response on mismatch', async () => {
+    vi.useFakeTimers()
+    const { PROOF_WORKER_PROTOCOL_VERSION } = await import('./proof-worker-manager')
+    const manager = createManager()
+    await manager.init()
+
+    const pending = manager.verifyProof(EVIDENCE, PROOF, CONTRACT, 1000)
+    const [id] = [...internals(manager).messageHandlers.keys()]
+    const acceptBuffers = vi.fn(() => [new ArrayBuffer(16)])
+
+    const result = manager.handleWorkerMessage(
+      {
+        protocolVersion: PROOF_WORKER_PROTOCOL_VERSION + 1,
+        type: 'success',
+        id,
+        data: { valid: true, result: { evidence: EVIDENCE, proof: PROOF } },
+      },
+      acceptBuffers,
+    )
+
+    expect(acceptBuffers).not.toHaveBeenCalled()
+    expect(result).toMatchObject({
+      type: 'error',
+      id,
+      protocolVersion: PROOF_WORKER_PROTOCOL_VERSION,
+      error: {
+        code: 'PROTOCOL_VERSION_MISMATCH',
+        privacySafe: true,
+        reloadRequired: true,
+      },
+    })
+    expect(result.error?.message).toContain('Reload required')
+    await expect(pending).resolves.toEqual(result)
+    expect(internals(manager).messageHandlers.size).toBe(0)
+
+    const text = loggedText()
+    expect(text).not.toContain(EVIDENCE)
+    expect(text).not.toContain(PROOF)
+  })
+
+  it('rejects stringified or missing protocol versions without unsafe fallback parsing or accepting buffers', async () => {
+    const manager = createManager()
+    await manager.init()
+    const acceptBuffers = vi.fn(() => [new ArrayBuffer(8)])
+
+    const missing = manager.handleWorkerMessage({ type: 'success', id: 'req-1' }, acceptBuffers)
+    const stringified = manager.handleWorkerMessage(
+      { protocolVersion: String(manager.getProtocolVersion()), type: 'success', id: 'req-2' },
+      acceptBuffers,
+    )
+    const primitive = manager.handleWorkerMessage('not-an-object', acceptBuffers)
+
+    expect(acceptBuffers).not.toHaveBeenCalled()
+    for (const res of [missing, stringified, primitive]) {
+      expect(res.type).toBe('error')
+      expect(res.error?.code).toBe('PROTOCOL_VERSION_MISMATCH')
+      expect(res.error?.reloadRequired).toBe(true)
+      expect(res.error?.privacySafe).toBe(true)
+    }
+  })
+
+  it('accepts transferred buffers and settles normally when protocolVersion matches', async () => {
+    vi.useFakeTimers()
+    const manager = createManager()
+    await manager.init()
+
+    const pending = manager.verifyProof(EVIDENCE, PROOF, CONTRACT, 1000)
+    const [id] = [...internals(manager).messageHandlers.keys()]
+    const buffer = new ArrayBuffer(16)
+    const acceptBuffers = vi.fn(() => [buffer])
+
+    const response: ProofWorkerResponse = {
+      protocolVersion: manager.getProtocolVersion(),
+      type: 'success',
+      id,
+      data: { valid: true },
+    }
+    const handled = manager.handleWorkerMessage(response, acceptBuffers)
+
+    expect(acceptBuffers).toHaveBeenCalledTimes(1)
+    expect(handled).toEqual(response)
+    await expect(pending).resolves.toEqual(response)
+    expect(internals(manager).messageHandlers.size).toBe(0)
+  })
+})
+
+describe('getResourceAdmissionDecision', () => {
+  it('explains memory, thread, and concurrency decisions before proving starts', () => {
+    const manager = createManager({ maxMemoryMB: 256 })
+    const decision = manager.getResourceAdmissionDecision({
+      crossOriginIsolated: true,
+      hardwareConcurrency: 4,
+      deviceMemoryGB: 8,
+    })
+
+    expect(decision.admitted).toBe(true)
+    expect(decision.mode).toBe('multithreaded')
+    expect(decision.threads.admitted).toBe(4)
+    expect(decision.memory.maxMemoryBytes).toBe(256 * 1024 * 1024)
+    expect(decision.concurrency.activeTasks).toBe(0)
+    expect(decision.concurrency.maxConcurrentTasks).toBe(1)
+    expect(decision.summary).toContain('Memory within budget')
+    expect(decision.summary).toContain('4 threads')
+    expect(decision.summary).toContain('0/1 active')
+  })
+
+  it('preserves a safe single-threaded fallback for constrained browsers', () => {
+    const manager = createManager()
+    const decision = manager.getResourceAdmissionDecision({
+      crossOriginIsolated: false,
+      hardwareConcurrency: 8,
+      deviceMemoryGB: 2,
+    })
+
+    expect(decision.admitted).toBe(true)
+    expect(decision.mode).toBe('single-threaded-fallback')
+    expect(decision.fallbackApplied).toBe(true)
+    expect(decision.threads.admitted).toBe(1)
+    expect(decision.memory.constrained).toBe(true)
+  })
+
+  it('reflects live active tasks and rejects when concurrency limit is reached', async () => {
+    vi.useFakeTimers()
+    const manager = createManager()
+    await manager.init()
+
+    const pending = manager.verifyProof(EVIDENCE, PROOF, CONTRACT, 100)
+    const assertion = expect(pending).rejects.toThrow('Verification timed out')
+
+    const busyDecision = manager.getResourceAdmissionDecision({
+      crossOriginIsolated: true,
+      hardwareConcurrency: 4,
+    })
+    expect(busyDecision.admitted).toBe(false)
+    expect(busyDecision.mode).toBe('rejected')
+    expect(busyDecision.reasonCodes).toContain('concurrency_limit_reached')
+    expect(busyDecision.concurrency.activeTasks).toBe(1)
+    expect(busyDecision.concurrency.availableSlots).toBe(0)
+
+    await vi.advanceTimersByTimeAsync(100)
+    await assertion
+
+    const idleDecision = manager.getResourceAdmissionDecision({
+      crossOriginIsolated: true,
+      hardwareConcurrency: 4,
+    })
+    expect(idleDecision.admitted).toBe(true)
+    expect(idleDecision.concurrency.activeTasks).toBe(0)
+  })
+})
+
+
+describe('per-operation proof memory accounting', () => {
+  it('accounts allocated and released buffer classes across verify lifecycle without exposing witness contents', async () => {
+    vi.useFakeTimers()
+    const manager = createManager()
+    await manager.init()
+
+    const pending = manager.verifyProof(EVIDENCE, PROOF, CONTRACT, 1000)
+    const [id] = [...internals(manager).messageHandlers.keys()]
+
+    const activeReport = manager.getOperationMemoryReport(id)
+    expect(activeReport).toBeDefined()
+    expect(activeReport?.status).toBe('active')
+    expect(activeReport?.precision).toBe('operation-buffer-estimate')
+    expect(activeReport?.browserWidePrecision).toBe(false)
+    expect(activeReport?.classes.witness.allocatedCount).toBe(1)
+    expect(activeReport?.classes.witness.activeBytes).toBe(new TextEncoder().encode(EVIDENCE).byteLength)
+    expect(activeReport?.classes.proof.allocatedCount).toBe(1)
+    expect(activeReport?.classes.publicInput.allocatedCount).toBe(1)
+    expect(activeReport?.totals.releasedBytes).toBe(0)
+
+    const response: ProofWorkerResponse = {
+      protocolVersion: manager.getProtocolVersion(),
+      type: 'success',
+      id,
+      data: { valid: true },
+    }
+    manager.handleWorkerMessage(response, () => [new ArrayBuffer(32)])
+    await expect(pending).resolves.toEqual(response)
+
+    const completedReport = manager.getOperationMemoryReport(id)
+    expect(completedReport?.status).toBe('completed')
+    expect(completedReport?.classes.proof.allocatedCount).toBe(2)
+    expect(completedReport?.classes.proof.releasedCount).toBe(2)
+    expect(completedReport?.totals.activeBytes).toBe(0)
+    expect(completedReport?.totals.allocatedBytes).toBe(completedReport?.totals.releasedBytes)
+
+    const serialized = JSON.stringify(completedReport)
+    expect(serialized).not.toContain(EVIDENCE)
+    expect(serialized).not.toContain(PROOF)
+    expect(serialized).not.toContain(CONTRACT)
+  })
+
+  it('releases buffers on timeout, protocol mismatch failure, and manager destroy', async () => {
+    vi.useFakeTimers()
+    const manager = createManager()
+    await manager.init()
+
+    // Timeout path
+    const timedOut = manager.verifyProof(EVIDENCE, PROOF, CONTRACT, 100)
+    const [timeoutId] = [...internals(manager).messageHandlers.keys()]
+    const timeoutAssertion = expect(timedOut).rejects.toThrow('Verification timed out')
+    await vi.advanceTimersByTimeAsync(100)
+    await timeoutAssertion
+    expect(manager.getOperationMemoryReport(timeoutId)).toMatchObject({
+      status: 'timed_out',
+      totals: { activeBytes: 0 },
+    })
+
+    // Protocol mismatch path (no transferred buffers allocated)
+    const mismatched = manager.verifyProof(EVIDENCE, PROOF, CONTRACT, 500)
+    const [mismatchId] = [...internals(manager).messageHandlers.keys()]
+    manager.handleWorkerMessage(
+      { protocolVersion: manager.getProtocolVersion() + 1, type: 'success', id: mismatchId },
+      () => [new ArrayBuffer(64)],
+    )
+    await mismatched
+    const mismatchReport = manager.getOperationMemoryReport(mismatchId)
+    expect(mismatchReport?.status).toBe('failed')
+    expect(mismatchReport?.classes.proof.allocatedCount).toBe(1)
+    expect(mismatchReport?.totals.activeBytes).toBe(0)
+
+    // Destroy path
+    const cancelled = manager.verifyProof(EVIDENCE, PROOF, CONTRACT, 500)
+    const [cancelId] = [...internals(manager).messageHandlers.keys()]
+    cancelled.catch(() => {})
+    manager.destroy()
+    expect(manager.getOperationMemoryReport(cancelId)).toMatchObject({
+      status: 'cancelled',
+      totals: { activeBytes: 0 },
+    })
+  })
+
+  it('bounds tracked operation history and rejects oversized inputs fail-closed', async () => {
+    vi.useFakeTimers()
+    const { PROOF_MEMORY_ACCOUNTING_LIMITS } = await import('./proof-worker-manager')
+    const { PROOF_WORKER_MEMORY_LIMITS } = await import('../proofWorkerMemory')
+    const manager = createManager()
+    await manager.init()
+
+    const totalOps = PROOF_MEMORY_ACCOUNTING_LIMITS.maxTrackedOperations + 5
+    for (let i = 0; i < totalOps; i++) {
+      const pending = manager.verifyProof(EVIDENCE, PROOF, CONTRACT, 50)
+      const [id] = [...internals(manager).messageHandlers.keys()]
+      manager.handleWorkerMessage({
+        protocolVersion: manager.getProtocolVersion(),
+        type: 'success',
+        id,
+        data: { valid: true },
+      })
+      await pending
+    }
+
+    const snapshot = manager.getMemoryAccountingSnapshot()
+    expect(snapshot.length).toBe(PROOF_MEMORY_ACCOUNTING_LIMITS.maxTrackedOperations)
+
+    const oversizedWitness = 'x'.repeat(PROOF_WORKER_MEMORY_LIMITS.maxWitnessBytes + 1)
+    await expect(
+      manager.verifyProof(oversizedWitness, PROOF, CONTRACT, 50),
+    ).rejects.toThrow('proof_worker_memory_exceeded')
+    expect(internals(manager).messageHandlers.size).toBe(0)
+  })
+})
+
 
 describe('single ownership protocol and operation generations', () => {
   it('enforces single ownership and advances generation monotonically', async () => {
@@ -500,7 +902,8 @@ describe('single ownership protocol and operation generations', () => {
     const [messageId] = [...internals(manager).messageHandlers.keys()]
     const gen = manager.getGeneration()
 
-    const progressResult = manager.handleWorkerMessage({
+    const progressResult = manager.dispatchWorkerMessage({
+      protocolVersion: PROOF_WORKER_PROTOCOL_VERSION,
       type: 'progress',
       id: messageId,
       generation: gen,
@@ -511,12 +914,13 @@ describe('single ownership protocol and operation generations', () => {
     expect(progressEvents[0].data?.stage).toBe('generating_proof')
 
     const proofResponse: ProofWorkerResponse = {
+      protocolVersion: PROOF_WORKER_PROTOCOL_VERSION,
       type: 'success',
       id: messageId,
       generation: gen,
       data: { valid: true },
     }
-    const proofResult = manager.handleWorkerMessage(proofResponse)
+    const proofResult = manager.dispatchWorkerMessage(proofResponse)
     expect(proofResult).toEqual({ accepted: true, generation: gen, operationId: messageId })
     await expect(pending).resolves.toEqual(proofResponse)
   })
@@ -536,7 +940,8 @@ describe('single ownership protocol and operation generations', () => {
     await manager.cancelProof()
     expect(manager.getGeneration()).toBeGreaterThan(staleGen)
 
-    const staleProgress = manager.handleWorkerMessage({
+    const staleProgress = manager.dispatchWorkerMessage({
+      protocolVersion: PROOF_WORKER_PROTOCOL_VERSION,
       type: 'progress',
       id: messageId,
       generation: staleGen,
@@ -549,7 +954,8 @@ describe('single ownership protocol and operation generations', () => {
       receivedGeneration: staleGen,
     })
 
-    const staleProof = manager.handleWorkerMessage({
+    const staleProof = manager.dispatchWorkerMessage({
+      protocolVersion: PROOF_WORKER_PROTOCOL_VERSION,
       type: 'success',
       id: messageId,
       generation: staleGen,
@@ -581,7 +987,8 @@ describe('single ownership protocol and operation generations', () => {
     const newOwner = manager.acquireOwnership('op-after-restart')
 
     // Stale progress from the replaced worker's generation is rejected
-    const staleProgress = manager.handleWorkerMessage({
+    const staleProgress = manager.dispatchWorkerMessage({
+      protocolVersion: PROOF_WORKER_PROTOCOL_VERSION,
       type: 'progress',
       id: oldOwner.operationId,
       generation: oldOwner.generation,
@@ -595,7 +1002,8 @@ describe('single ownership protocol and operation generations', () => {
     })
 
     // Stale proof result from the replaced worker's generation is rejected
-    const staleProof = manager.handleWorkerMessage({
+    const staleProof = manager.dispatchWorkerMessage({
+      protocolVersion: PROOF_WORKER_PROTOCOL_VERSION,
       type: 'success',
       id: oldOwner.operationId,
       generation: oldOwner.generation,
@@ -609,7 +1017,8 @@ describe('single ownership protocol and operation generations', () => {
     })
 
     // Active owner's generation is accepted
-    const activeProgress = manager.handleWorkerMessage({
+    const activeProgress = manager.dispatchWorkerMessage({
+      protocolVersion: PROOF_WORKER_PROTOCOL_VERSION,
       type: 'progress',
       id: newOwner.operationId,
       generation: newOwner.generation,
@@ -626,7 +1035,8 @@ describe('single ownership protocol and operation generations', () => {
     const manager = createManager()
 
     expect(
-      manager.handleWorkerMessage({ type: 'progress', id: 'op-1', generation: 1 }),
+      manager.dispatchWorkerMessage({
+      protocolVersion: PROOF_WORKER_PROTOCOL_VERSION, type: 'progress', id: 'op-1', generation: 1 }),
     ).toEqual({
       accepted: false,
       reason: 'not_initialized',
@@ -638,7 +1048,8 @@ describe('single ownership protocol and operation generations', () => {
     const owner = manager.acquireOwnership('op-owned')
 
     expect(
-      manager.handleWorkerMessage({ type: 'progress', id: 'op-owned' }),
+      manager.dispatchWorkerMessage({
+      protocolVersion: PROOF_WORKER_PROTOCOL_VERSION, type: 'progress', id: 'op-owned' }),
     ).toEqual({
       accepted: false,
       reason: 'stale_generation',
@@ -647,7 +1058,8 @@ describe('single ownership protocol and operation generations', () => {
     })
 
     expect(
-      manager.handleWorkerMessage({
+      manager.dispatchWorkerMessage({
+      protocolVersion: PROOF_WORKER_PROTOCOL_VERSION,
         type: 'success',
         id: 'op-wrong',
         generation: owner.generation,
@@ -659,6 +1071,76 @@ describe('single ownership protocol and operation generations', () => {
       expectedGeneration: owner.generation,
       receivedGeneration: owner.generation,
     })
+  })
+
+  it('ignores a late result after timeout without accepting its buffers', async () => {
+    vi.useFakeTimers()
+    const manager = createManager()
+    await manager.init()
+
+    const pending = manager.verifyProof(EVIDENCE, PROOF, CONTRACT, 100)
+    const [messageId] = [...internals(manager).messageHandlers.keys()]
+    const assertion = expect(pending).rejects.toThrow('Verification timed out')
+    await vi.advanceTimersByTimeAsync(100)
+    await assertion
+
+    const acceptBuffers = vi.fn(() => [new ArrayBuffer(8)])
+    const late = manager.dispatchWorkerMessage(
+      { protocolVersion: PROOF_WORKER_PROTOCOL_VERSION, type: 'success', id: messageId, data: { valid: true } },
+      acceptBuffers,
+    )
+    expect(late).toMatchObject({ accepted: false, reason: 'unowned_operation' })
+    expect(acceptBuffers).not.toHaveBeenCalled()
+  })
+
+  it('never settles another job with a foreign or stale message', async () => {
+    vi.useFakeTimers()
+    const manager = createManager()
+    await manager.init()
+
+    const pending = manager.verifyProof(EVIDENCE, PROOF, CONTRACT, 100)
+    const [messageId] = [...internals(manager).messageHandlers.keys()]
+    let settled = false
+    pending.then(() => (settled = true), () => (settled = true))
+
+    expect(
+      manager.dispatchWorkerMessage({ protocolVersion: PROOF_WORKER_PROTOCOL_VERSION, type: 'success', id: 'foreign' }),
+    ).toMatchObject({ accepted: false, reason: 'unowned_operation' })
+    expect(
+      manager.dispatchWorkerMessage({
+        protocolVersion: PROOF_WORKER_PROTOCOL_VERSION,
+        type: 'error',
+        id: messageId,
+        generation: manager.getGeneration() + 7,
+      }),
+    ).toMatchObject({ accepted: false, reason: 'stale_generation' })
+    // A protocol mismatch from a foreign id must not reject the pending job either.
+    manager.handleWorkerMessage({ protocolVersion: 999, type: 'success', id: 'foreign' })
+
+    await Promise.resolve()
+    expect(settled).toBe(false)
+    expect(internals(manager).messageHandlers.has(messageId)).toBe(true)
+
+    const assertion = expect(pending).rejects.toThrow('Verification timed out')
+    await vi.advanceTimersByTimeAsync(100)
+    await assertion
+  })
+
+  it('ignores messages from a terminated worker after destroy', async () => {
+    const manager = createManager()
+    await manager.init()
+    internals(manager).worker = new FakeWorker() as unknown as Worker
+    const owner = manager.acquireOwnership('op-before-destroy')
+    manager.destroy()
+
+    expect(
+      manager.dispatchWorkerMessage({
+        protocolVersion: PROOF_WORKER_PROTOCOL_VERSION,
+        type: 'success',
+        id: owner.operationId,
+        generation: owner.generation,
+      }),
+    ).toMatchObject({ accepted: false })
   })
 })
 
@@ -676,13 +1158,15 @@ describe('explicit worker teardown acknowledgement', () => {
     expect(fake.posted).toHaveLength(1)
     const cancelMsg = fake.posted[0] as ProofWorkerMessage
     expect(cancelMsg.type).toBe('cancel')
+    expect(cancelMsg.protocolVersion).toBe(PROOF_WORKER_PROTOCOL_VERSION)
     expect(cancelMsg.id).toMatch(/^cancel_/)
     expect(cancelMsg.generation).toBe(owner.generation + 1)
     expect(fake.terminated).toBe(false)
 
     // Acknowledge before the bounded interval expires
     await vi.advanceTimersByTimeAsync(100)
-    const dispatch = manager.handleWorkerMessage({
+    const dispatch = manager.dispatchWorkerMessage({
+        protocolVersion: PROOF_WORKER_PROTOCOL_VERSION,
       type: 'teardown_ack',
       id: cancelMsg.id,
       generation: cancelMsg.generation,
@@ -775,7 +1259,8 @@ describe('explicit worker teardown acknowledgement', () => {
 
     // Unknown cancelId is rejected
     expect(
-      manager.handleWorkerMessage({
+      manager.dispatchWorkerMessage({
+        protocolVersion: PROOF_WORKER_PROTOCOL_VERSION,
         type: 'teardown_ack',
         id: 'cancel_unknown',
         generation: cancelMsg.generation,
@@ -789,7 +1274,8 @@ describe('explicit worker teardown acknowledgement', () => {
 
     // Mismatched generation is rejected and does not confirm teardown
     expect(
-      manager.handleWorkerMessage({
+      manager.dispatchWorkerMessage({
+        protocolVersion: PROOF_WORKER_PROTOCOL_VERSION,
         type: 'teardown_ack',
         id: cancelMsg.id,
         generation: (cancelMsg.generation ?? 0) + 99,
@@ -825,5 +1311,50 @@ describe('explicit worker teardown acknowledgement', () => {
     expect(result.forced).toBe(true)
     expect(fake.terminated).toBe(true)
     expect(vi.getTimerCount()).toBe(0)
+  })
+
+  it('never confirms teardown from a stale, unversioned, or superseded ack and leaves memory accounting alone', async () => {
+    vi.useFakeTimers()
+    const manager = createManager()
+    await manager.init()
+    const fake = new FakeWorker()
+    internals(manager).worker = fake as unknown as Worker
+
+    const teardownPromise = manager.cancelAndTeardown({ timeoutMs: 100 })
+    const cancelMsg = fake.posted[0] as ProofWorkerMessage
+
+    // An operation issued after the teardown request owns its own memory accounting.
+    const pending = manager.verifyProof(EVIDENCE, PROOF, CONTRACT, 1000)
+    pending.catch(() => {})
+    const [opId] = [...internals(manager).messageHandlers.keys()]
+
+    // Missing generation and protocol-mismatched acks are not accepted.
+    expect(manager.acknowledgeTeardown(cancelMsg.id!, undefined as unknown as number)).toBe(false)
+    manager.handleWorkerMessage({ protocolVersion: 999, type: 'teardown_ack', id: cancelMsg.id, generation: cancelMsg.generation })
+    // An ack naming another operation's id cannot release that operation's accounting.
+    expect(
+      manager.dispatchWorkerMessage(
+        { protocolVersion: PROOF_WORKER_PROTOCOL_VERSION, type: 'teardown_ack', id: opId, generation: cancelMsg.generation },
+        () => [new ArrayBuffer(8)],
+      ),
+    ).toMatchObject({ accepted: false, reason: 'unowned_operation' })
+    expect(manager.getOperationMemoryReport(opId)?.status).toBe('active')
+    expect(internals(manager).messageHandlers.has(opId)).toBe(true)
+
+    // A replacement worker supersedes the teardown generation: its ack is now stale.
+    manager.replaceWorker(new FakeWorker() as unknown as Worker)
+    expect(
+      manager.dispatchWorkerMessage({
+        protocolVersion: PROOF_WORKER_PROTOCOL_VERSION,
+        type: 'teardown_ack',
+        id: cancelMsg.id,
+        generation: cancelMsg.generation,
+      }),
+    ).toMatchObject({ accepted: false, reason: 'stale_generation' })
+
+    await vi.advanceTimersByTimeAsync(100)
+    const result = await teardownPromise
+    expect(result.status).toBe('forced')
+    expect(manager.getLastTeardownResult()?.confirmed).toBe(false)
   })
 })

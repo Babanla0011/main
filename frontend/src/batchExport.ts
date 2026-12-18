@@ -2,9 +2,13 @@ import {
   BATCH_CHECKPOINT_PROTOCOL,
   BATCH_CHECKPOINT_VERSION,
   BatchCheckpointError,
+  classifyBatchOutcome,
   isCompletedBatchOutcome,
+  orderBatchResults,
   type BatchItemResult,
   type BatchOutcome,
+  type BatchPreflightReport,
+  type BatchResultCategory,
   type BatchVerificationCheckpoint,
 } from './batchVerifier'
 import type { ProofManifest } from './proofManifest'
@@ -13,7 +17,11 @@ export type ExportPrivacyProfile = 'public' | 'owner-only'
 
 export const DEFAULT_EXPORT_PRIVACY_PROFILE: ExportPrivacyProfile = 'owner-only'
 
+// Identity fields `id`/`sourceItemId` may be caller-supplied input IDs (possibly
+// filenames) and `archiveFileName` is derived from `fileName`, so public omits them.
 export const PUBLIC_EXPORT_FIELDS = [
+  'inputIndex',
+  'resultCategory',
   'status',
   'videoHash',
   'metadataHash',
@@ -25,7 +33,12 @@ export const PUBLIC_EXPORT_FIELDS = [
 ] as const
 
 export const OWNER_ONLY_EXPORT_FIELDS = [
+  'id',
+  'inputIndex',
+  'sourceItemId',
   'fileName',
+  'archiveFileName',
+  'resultCategory',
   'fileSizeBytes',
   'status',
   'videoHash',
@@ -52,7 +65,7 @@ export const EXPORT_PRIVACY_PROFILES: Record<ExportPrivacyProfile, ExportPrivacy
     id: 'public',
     label: 'Public (Redacted)',
     description:
-      'Shareable verification outcomes and cryptographic commitments only. Excludes raw filenames, duplicate filename references, diagnostic messages, and private issuer notes.',
+      'Shareable verification outcomes and cryptographic commitments only. Excludes raw filenames, filename-derived archive names, caller-supplied input IDs, duplicate filename references, diagnostic messages, failure reasons, and private issuer notes.',
     fields: PUBLIC_EXPORT_FIELDS,
   },
   'owner-only': {
@@ -75,6 +88,8 @@ export function assertValidExportPrivacyProfile(
 }
 
 export type PublicBatchReportItem = {
+  inputIndex: number
+  resultCategory: BatchResultCategory
   status: string
   videoHash: string | null
   metadataHash: string | null
@@ -107,6 +122,12 @@ export type ArchiveFilenameOptions = {
   extension?: string
   /** Optional sanitized relative directory prefix (e.g. "receipts"). */
   directory?: string
+}
+
+/** {@link sanitizeBatchResults} options: archive filename bounds plus the privacy profile. */
+export type BatchExportOptions = ArchiveFilenameOptions & {
+  /** Defaults to {@link DEFAULT_EXPORT_PRIVACY_PROFILE} (`owner-only`). */
+  profile?: ExportPrivacyProfile
 }
 
 export type StatementConflict = {
@@ -142,6 +163,8 @@ export class BatchExportConflictError extends Error {
  * input identity (`id` and `inputIndex`) without raw `File` handles or media bytes.
  */
 export type CleanBatchReportItem = {
+  id: string
+  inputIndex: number
   sourceItemId: string
   fileName: string
   archiveFileName: string
@@ -160,13 +183,51 @@ export type CleanBatchReportItem = {
   issuerNote?: string | null
 }
 
+export type BatchArchiveEntry = {
+  sourceItemId: string
+  sourceFileName: string
+  outputPath: string
+  result: CleanBatchReportItem
+}
+
+export type BatchArchiveManifest = {
+  protocol: 'harpocrates-batch-archive'
+  version: 1
+  exportedAt: string
+  maxFileNameLength: number
+  totalEntries: number
+  entries: BatchArchiveEntry[]
+}
+
 export type BatchResultManifest = {
   protocol: typeof BATCH_REPORT_PROTOCOL
   version: typeof BATCH_REPORT_VERSION
   exportedAt: string
   totalCount: number
+  /** Per-category tallies; optional so manifests exported before it still parse. */
+  counts?: Record<BatchResultCategory, number>
   results: CleanBatchReportItem[]
 }
+
+/** Serialized `exportBatchJSON` report; `public` reports carry redacted rows. */
+export type BatchReportExport = Omit<BatchResultManifest, 'results'> & {
+  privacyProfile: ExportPrivacyProfile
+  results: CleanBatchReportItem[] | PublicBatchReportItem[]
+  /** Aggregate preflight counts only; never carries filenames, so it is safe for every profile. */
+  preflight?: BatchPreflightSummary
+}
+
+export type BatchPreflightSummary = Pick<
+  BatchPreflightReport,
+  | 'totalFiles'
+  | 'totalBytes'
+  | 'validCount'
+  | 'duplicateCount'
+  | 'unsupportedCount'
+  | 'oversizedCount'
+  | 'canProceed'
+  | 'hasIssues'
+>
 
 export type TrustContextField =
   | 'chainStatus'
@@ -238,6 +299,266 @@ export type ReceiptCollection = {
   exportedAt: string
   totalItems: number
   receipts: ProofManifest[]
+}
+
+function resolveMaxArchiveFilenameLength(maxLength?: number): number {
+  const resolved = maxLength ?? DEFAULT_MAX_ARCHIVE_FILENAME_LENGTH
+  if (
+    !Number.isInteger(resolved) ||
+    resolved < MIN_ARCHIVE_FILENAME_LENGTH ||
+    resolved > MAX_ARCHIVE_FILENAME_LENGTH
+  ) {
+    throw new RangeError(
+      `Archive filename maxLength must be an integer between ${MIN_ARCHIVE_FILENAME_LENGTH} and ${MAX_ARCHIVE_FILENAME_LENGTH}, received ${String(maxLength)}.`,
+    )
+  }
+  return resolved
+}
+
+function sanitizeExtension(rawExtension: string): string {
+  const cleaned = rawExtension
+    .replace(CONTROL_CHARS_RE, '')
+    .replace(/[^A-Za-z0-9.]+/g, '')
+    .replace(/^\.+/, '')
+  if (!cleaned) return ''
+  const bounded = cleaned.slice(0, MAX_ARCHIVE_EXTENSION_LENGTH - 1)
+  return `.${bounded}`
+}
+
+function sanitizeDirectory(directory?: string): string {
+  if (!directory) return ''
+  const segments = directory
+    .replace(CONTROL_CHARS_RE, '')
+    .split(/[/\\]+/)
+    .map((segment) =>
+      segment
+        .replace(UNSAFE_FILENAME_CHARS_RE, '_')
+        .replace(/_+/g, '_')
+        .replace(/^[._]+|[._]+$/g, ''),
+    )
+    .filter((segment) => segment.length > 0 && segment !== '.' && segment !== '..')
+  return segments.join('/')
+}
+
+function parseSanitizedNameParts(
+  fileName: string,
+  overrideExtension?: string,
+): { stem: string; extension: string } {
+  const stripped = fileName.replace(CONTROL_CHARS_RE, '').trim()
+  const pathSegments = stripped
+    .split(/[/\\]+/)
+    .map((segment) => segment.trim())
+    .filter((segment) => segment.length > 0 && segment !== '.' && segment !== '..')
+
+  const baseName = pathSegments.length > 0 ? pathSegments[pathSegments.length - 1] : ''
+
+  let rawStem = baseName
+  let extension = ''
+
+  if (overrideExtension !== undefined) {
+    extension = sanitizeExtension(overrideExtension)
+    const dotIndex = baseName.lastIndexOf('.')
+    if (dotIndex > 0) {
+      rawStem = baseName.slice(0, dotIndex)
+    }
+  } else {
+    const dotIndex = baseName.lastIndexOf('.')
+    if (dotIndex > 0 && dotIndex < baseName.length - 1) {
+      const candidateExt = baseName.slice(dotIndex + 1)
+      if (/^[A-Za-z0-9]{1,15}$/.test(candidateExt)) {
+        rawStem = baseName.slice(0, dotIndex)
+        extension = `.${candidateExt}`
+      }
+    }
+  }
+
+  let stem = rawStem
+    .replace(UNSAFE_FILENAME_CHARS_RE, '_')
+    .replace(/_+/g, '_')
+    .replace(/^[._]+|[._]+$/g, '')
+
+  if (!stem) {
+    stem = 'item'
+  }
+
+  if (WINDOWS_RESERVED_NAME_RE.test(stem)) {
+    stem = `item_${stem}`
+  }
+
+  return { stem, extension }
+}
+
+function buildBoundedFileName(
+  stem: string,
+  extension: string,
+  maxLength: number,
+  suffix = '',
+): string {
+  const maxStemLength = Math.max(1, maxLength - extension.length - suffix.length)
+  let boundedStem = stem.slice(0, maxStemLength).replace(/[._]+$/g, '')
+  if (!boundedStem) {
+    boundedStem = 'item'.slice(0, maxStemLength)
+  }
+  return `${boundedStem}${suffix}${extension}`
+}
+
+/**
+ * Normalizes and bounds a single batch archive filename, removing path traversal,
+ * control characters, unsafe filesystem characters, and reserved device names.
+ */
+export function boundArchiveFilename(
+  fileName: string,
+  options: ArchiveFilenameOptions = {},
+): string {
+  const maxLength = resolveMaxArchiveFilenameLength(options.maxLength)
+  const { stem, extension } = parseSanitizedNameParts(fileName, options.extension)
+  const boundedName = buildBoundedFileName(stem, extension, maxLength)
+  const dir = sanitizeDirectory(options.directory)
+  return dir ? `${dir}/${boundedName}` : boundedName
+}
+
+function allocateArchivePaths(
+  results: BatchItemResult[],
+  options: ArchiveFilenameOptions = {},
+): string[] {
+  const maxLength = resolveMaxArchiveFilenameLength(options.maxLength)
+  const dir = sanitizeDirectory(options.directory)
+  const usedPaths = new Set<string>()
+
+  return results.map((item) => {
+    const { stem, extension } = parseSanitizedNameParts(item.fileName, options.extension)
+    let fileName = buildBoundedFileName(stem, extension, maxLength)
+    let outputPath = dir ? `${dir}/${fileName}` : fileName
+    let key = outputPath.toLowerCase()
+
+    if (usedPaths.has(key)) {
+      let counter = 2
+      while (usedPaths.has(key)) {
+        const suffix = `-${counter}`
+        fileName = buildBoundedFileName(stem, extension, maxLength, suffix)
+        outputPath = dir ? `${dir}/${fileName}` : fileName
+        key = outputPath.toLowerCase()
+        counter += 1
+      }
+    }
+
+    usedPaths.add(key)
+    return outputPath
+  })
+}
+
+/**
+ * Detects contradictory result rows that share a statement identifier
+ * (`videoHash`, `metadataHash`, or `manifest.proofId`) with conflicting
+ * verification outcomes or claims.
+ *
+ * Rows marked with `status === 'duplicate'` are excluded from conflict checks
+ * because they represent expected duplicate-file detections from batch hashing.
+ */
+export function detectConflictingStatements(results: BatchItemResult[]): StatementConflict[] {
+  const conflicts: StatementConflict[] = []
+  const byVideoHash = new Map<string, BatchItemResult>()
+  const byMetadataHash = new Map<string, BatchItemResult>()
+  const byProofId = new Map<string, BatchItemResult>()
+
+  for (const item of results) {
+    if (item.status === 'duplicate') {
+      continue
+    }
+
+    if (item.videoHash) {
+      const existing = byVideoHash.get(item.videoHash)
+      if (existing) {
+        const diff = describeRowConflict(existing, item)
+        if (diff) {
+          conflicts.push({
+            identifier: item.videoHash,
+            identifierType: 'videoHash',
+            firstFileName: existing.fileName,
+            conflictingFileName: item.fileName,
+            reason: diff,
+          })
+        }
+      } else {
+        byVideoHash.set(item.videoHash, item)
+      }
+    }
+
+    if (item.metadataHash) {
+      const existing = byMetadataHash.get(item.metadataHash)
+      if (existing) {
+        const diff = describeRowConflict(existing, item)
+        if (diff) {
+          conflicts.push({
+            identifier: item.metadataHash,
+            identifierType: 'metadataHash',
+            firstFileName: existing.fileName,
+            conflictingFileName: item.fileName,
+            reason: diff,
+          })
+        }
+      } else {
+        byMetadataHash.set(item.metadataHash, item)
+      }
+    }
+
+    const proofId = item.manifest?.proofId
+    if (proofId) {
+      const existing = byProofId.get(proofId)
+      if (existing) {
+        const diff = describeManifestConflict(existing, item)
+        if (diff) {
+          conflicts.push({
+            identifier: proofId,
+            identifierType: 'proofId',
+            firstFileName: existing.fileName,
+            conflictingFileName: item.fileName,
+            reason: diff,
+          })
+        }
+      } else {
+        byProofId.set(proofId, item)
+      }
+    }
+  }
+
+  return conflicts
+}
+
+function describeRowConflict(a: BatchItemResult, b: BatchItemResult): string | null {
+  const diffs: string[] = []
+  if (a.status !== b.status) diffs.push(`status (${a.status} vs ${b.status})`)
+  if (a.videoHash !== b.videoHash) diffs.push(`videoHash (${a.videoHash} vs ${b.videoHash})`)
+  if (a.metadataHash !== b.metadataHash) diffs.push(`metadataHash (${a.metadataHash} vs ${b.metadataHash})`)
+  if (a.sourceHash !== b.sourceHash) diffs.push(`sourceHash (${a.sourceHash} vs ${b.sourceHash})`)
+  if (a.tier !== b.tier) diffs.push(`tier (${a.tier} vs ${b.tier})`)
+  if (a.chainStatus !== b.chainStatus) diffs.push(`chainStatus (${a.chainStatus} vs ${b.chainStatus})`)
+  return diffs.length > 0 ? `conflicting ${diffs.join(', ')}` : null
+}
+
+function describeManifestConflict(a: BatchItemResult, b: BatchItemResult): string | null {
+  const ma = a.manifest
+  const mb = b.manifest
+  if (!ma || !mb) return null
+  const diffs: string[] = []
+  if (ma.videoHash !== mb.videoHash) diffs.push(`videoHash (${ma.videoHash} vs ${mb.videoHash})`)
+  if (ma.metadataHash !== mb.metadataHash) diffs.push(`metadataHash (${ma.metadataHash} vs ${mb.metadataHash})`)
+  if (ma.tier !== mb.tier) diffs.push(`tier (${ma.tier} vs ${mb.tier})`)
+  if (ma.contractId !== mb.contractId) diffs.push(`contractId (${ma.contractId} vs ${mb.contractId})`)
+  return diffs.length > 0 ? `conflicting manifest ${diffs.join(', ')}` : null
+}
+
+/**
+ * Validates batch results before serialization, throwing
+ * {@link BatchExportConflictError} if any duplicate conflicting statement
+ * identifiers are found. Preserves and returns valid unique results.
+ */
+export function validateBatchExportResults(results: BatchItemResult[]): BatchItemResult[] {
+  const conflicts = detectConflictingStatements(results)
+  if (conflicts.length > 0) {
+    throw new BatchExportConflictError(conflicts)
+  }
+  return results
 }
 
 const TRUST_CONTEXT_FIELDS: readonly TrustContextField[] = [
@@ -378,11 +699,28 @@ export function parseBatchResultManifest(
     ) {
       throw new Error(`Invalid batch result item at index ${idx}: invalid field types.`)
     }
+    // Identity fields (#1487/#1492) are optional so manifests exported before them still parse.
+    if (
+      (entry.id !== undefined && typeof entry.id !== 'string') ||
+      (entry.sourceItemId !== undefined && typeof entry.sourceItemId !== 'string') ||
+      (entry.archiveFileName !== undefined && typeof entry.archiveFileName !== 'string') ||
+      (entry.inputIndex !== undefined &&
+        (typeof entry.inputIndex !== 'number' || !Number.isInteger(entry.inputIndex) || entry.inputIndex < 0))
+    ) {
+      throw new Error(`Invalid batch result item at index ${idx}: invalid identity fields.`)
+    }
+    const id = typeof entry.id === 'string' ? entry.id : ''
 
     return {
+      id,
+      inputIndex: typeof entry.inputIndex === 'number' ? entry.inputIndex : idx,
+      sourceItemId: typeof entry.sourceItemId === 'string' ? entry.sourceItemId : id,
+      archiveFileName: typeof entry.archiveFileName === 'string' ? entry.archiveFileName : entry.fileName,
       fileName: entry.fileName,
       fileSizeBytes: entry.fileSizeBytes,
       status: entry.status,
+      // Always derived from status so a tampered category cannot misreport results.
+      resultCategory: categoryForStatus(entry.status),
       videoHash: entry.videoHash,
       metadataHash: entry.metadataHash,
       sourceHash: entry.sourceHash,
@@ -539,28 +877,42 @@ export function exportBatchComparisonJSON(
 /**
  * Strips raw File handles and sensitive memory states, returning a clean,
  * privacy-safe serializable representation of batch verification results
- * according to the selected privacy profile.
+ * ordered by original selected `inputIndex` (never by completion order), with
+ * bounded, collision-safe deterministic archive filenames, shaped according to
+ * the selected privacy profile (`options.profile`, default `owner-only`).
  */
 export function sanitizeBatchResults(
   results: BatchItemResult[],
-  profile: 'public',
+  options: BatchExportOptions & { profile: 'public' },
 ): PublicBatchReportItem[]
 export function sanitizeBatchResults(
   results: BatchItemResult[],
-  profile?: 'owner-only',
+  options?: ArchiveFilenameOptions & { profile?: 'owner-only' },
 ): CleanBatchReportItem[]
 export function sanitizeBatchResults(
   results: BatchItemResult[],
-  profile: ExportPrivacyProfile,
+  options: BatchExportOptions,
 ): PublicBatchReportItem[] | CleanBatchReportItem[]
 export function sanitizeBatchResults(
   results: BatchItemResult[],
-  profile: ExportPrivacyProfile = DEFAULT_EXPORT_PRIVACY_PROFILE,
+  options: BatchExportOptions = {},
 ): PublicBatchReportItem[] | CleanBatchReportItem[] {
+  if (!options || typeof options !== 'object') {
+    throw new TypeError('sanitizeBatchResults options must be an object, e.g. { profile: "public" }.')
+  }
+  const profile = options.profile ?? DEFAULT_EXPORT_PRIVACY_PROFILE
   assertValidExportPrivacyProfile(profile)
 
+  const ordered = orderBatchResults(results)
+  // Allocated for every profile so archive option validation is never skipped.
+  const archivePaths = allocateArchivePaths(ordered, options)
+  const inputIndexOf = (item: BatchItemResult, idx: number): number =>
+    typeof item.inputIndex === 'number' && Number.isFinite(item.inputIndex) ? item.inputIndex : idx
+
   if (profile === 'public') {
-    return results.map((item) => ({
+    return ordered.map((item, idx) => ({
+      inputIndex: inputIndexOf(item, idx),
+      resultCategory: classifyBatchOutcome(item.status),
       status: item.status,
       videoHash: item.videoHash,
       metadataHash: item.metadataHash,
@@ -572,9 +924,12 @@ export function sanitizeBatchResults(
     }))
   }
 
-  return results.map((item) => ({
+  return ordered.map((item, idx) => ({
+    id: item.id,
+    inputIndex: inputIndexOf(item, idx),
+    sourceItemId: item.id,
     fileName: item.fileName,
-    archiveFileName: archivePaths[index],
+    archiveFileName: archivePaths[idx],
     fileSizeBytes: item.fileSizeBytes,
     status: item.status,
     resultCategory: classifyBatchOutcome(item.status),
@@ -599,10 +954,13 @@ export function buildBatchArchiveEntries(
   results: BatchItemResult[],
   options: ArchiveFilenameOptions = {},
 ): BatchArchiveEntry[] {
-  const sanitized = sanitizeBatchResults(results, options)
+  // Order once so each sanitized row stays paired with its source item.
+  const ordered = orderBatchResults(results)
+  // Archive entries are filename-based by design, so they are always owner-only.
+  const sanitized = sanitizeBatchResults(ordered, { ...options, profile: 'owner-only' })
   return sanitized.map((result, index) => ({
-    sourceItemId: results[index].id,
-    sourceFileName: results[index].fileName,
+    sourceItemId: ordered[index].id,
+    sourceFileName: ordered[index].fileName,
     outputPath: result.archiveFileName,
     result,
   }))
@@ -630,19 +988,33 @@ export function exportBatchArchiveManifest(
 }
 
 /**
- * Export privacy-safe JSON representation of batch results.
+ * Export privacy-safe, machine-readable JSON representation of batch results
+ * in stable original input order.
+ * Preserves exact raw field values without spreadsheet-formula escaping.
  * Throws {@link BatchExportConflictError} if duplicate conflicting statement
  * identifiers are detected.
  */
 export function exportBatchJSON(
   results: BatchItemResult[],
   profile: ExportPrivacyProfile = DEFAULT_EXPORT_PRIVACY_PROFILE,
+  preflight?: BatchPreflightReport | null,
 ): string {
   assertValidExportPrivacyProfile(profile)
-  const clean = sanitizeBatchResults(results, profile)
-  const report = {
-    protocol: 'harpocrates-batch-report',
-    version: 1,
+  const validated = validateBatchExportResults(results)
+  const clean = sanitizeBatchResults(validated, { profile })
+  const counts: Record<BatchResultCategory, number> = {
+    verified: 0,
+    skipped: 0,
+    cancelled: 0,
+    failed: 0,
+    'in-progress': 0,
+  }
+  for (const item of clean) {
+    counts[item.resultCategory]++
+  }
+  const report: BatchReportExport = {
+    protocol: BATCH_REPORT_PROTOCOL,
+    version: BATCH_REPORT_VERSION,
     privacyProfile: profile,
     exportedAt: new Date().toISOString(),
     totalCount: clean.length,
@@ -665,12 +1037,20 @@ export function exportBatchJSON(
 }
 
 /**
- * Export preflight report as structured JSON.
+ * Export a preflight report as JSON. The owner-only profile keeps filenames and
+ * reasons; the public profile keeps only input indexes, sizes and non-filename
+ * details, since reasons and `duplicateOf` embed raw filenames.
  */
-export function exportPreflightReportJSON(report: BatchPreflightReport): string {
+export function exportPreflightReportJSON(
+  report: BatchPreflightReport,
+  profile: ExportPrivacyProfile = DEFAULT_EXPORT_PRIVACY_PROFILE,
+): string {
+  assertValidExportPrivacyProfile(profile)
+  const isPublic = profile === 'public'
   const exportData = {
     protocol: 'harpocrates-preflight-report',
     version: 1,
+    privacyProfile: profile,
     exportedAt: report.completedAt || new Date().toISOString(),
     totalFiles: report.totalFiles,
     totalBytes: report.totalBytes,
@@ -680,55 +1060,78 @@ export function exportPreflightReportJSON(report: BatchPreflightReport): string 
     oversizedCount: report.oversizedCount,
     canProceed: report.canProceed,
     hasIssues: report.hasIssues,
-    duplicates: report.duplicates,
-    unsupported: report.unsupported,
-    oversized: report.oversized,
+    duplicates: isPublic
+      ? report.duplicates.map(({ index, fileSizeBytes }) => ({ index, fileSizeBytes }))
+      : report.duplicates,
+    unsupported: isPublic
+      ? report.unsupported.map(({ index, fileSizeBytes, mimeType }) => ({ index, fileSizeBytes, mimeType }))
+      : report.unsupported,
+    oversized: isPublic
+      ? report.oversized.map(({ index, fileSizeBytes, maxAllowedBytes }) => ({ index, fileSizeBytes, maxAllowedBytes }))
+      : report.oversized,
   }
   return JSON.stringify(exportData, null, 2)
 }
 
 /**
- * Export preflight report issues and summary as CSV.
+ * Export preflight issues as CSV with formula-injection escaping on every text
+ * column. The public profile omits the filename-bearing columns.
  */
-export function exportPreflightReportCSV(report: BatchPreflightReport): string {
-  const headers = ['Category', 'File Name', 'Size (Bytes)', 'Details', 'Reason']
-  const rows: string[][] = []
+export function exportPreflightReportCSV(
+  report: BatchPreflightReport,
+  profile: ExportPrivacyProfile = DEFAULT_EXPORT_PRIVACY_PROFILE,
+): string {
+  assertValidExportPrivacyProfile(profile)
+  const issues = [
+    ...report.duplicates.map((item) => ({
+      category: 'Duplicate Input',
+      item,
+      details: `Duplicate of ${item.duplicateOf}`,
+      publicDetails: '',
+    })),
+    ...report.unsupported.map((item) => ({
+      category: 'Unsupported Format',
+      item,
+      details: `Type: ${item.mimeType || 'unknown'} | Ext: ${item.extension || 'none'}`,
+      publicDetails: `Type: ${item.mimeType || 'unknown'}`,
+    })),
+    ...report.oversized.map((item) => ({
+      category: 'Oversized',
+      item,
+      details: `Limit: ${item.maxAllowedBytes} bytes`,
+      publicDetails: `Limit: ${item.maxAllowedBytes} bytes`,
+    })),
+  ]
 
-  for (const item of report.duplicates) {
-    rows.push([
-      'Duplicate Input',
-      escapeCSV(item.fileName),
+  if (profile === 'public') {
+    const headers = ['Category', 'Size (Bytes)', 'Details', 'Input Index']
+    const rows = issues.map(({ category, item, publicDetails }) => [
+      escapeCSV(category),
       String(item.fileSizeBytes),
-      escapeCSV(`Duplicate of ${item.duplicateOf}`),
-      escapeCSV(item.reason),
+      escapeCSV(publicDetails),
+      String(item.index),
     ])
+    return [headers.join(','), ...rows.map((r) => r.join(','))].join('\n')
   }
 
-  for (const item of report.unsupported) {
-    rows.push([
-      'Unsupported Format',
-      escapeCSV(item.fileName),
-      String(item.fileSizeBytes),
-      escapeCSV(`Type: ${item.mimeType || 'unknown'} | Ext: ${item.extension || 'none'}`),
-      escapeCSV(item.reason),
-    ])
-  }
-
-  for (const item of report.oversized) {
-    rows.push([
-      'Oversized',
-      escapeCSV(item.fileName),
-      String(item.fileSizeBytes),
-      escapeCSV(`Limit: ${item.maxAllowedBytes} bytes`),
-      escapeCSV(item.reason),
-    ])
-  }
-
+  const headers = ['Category', 'File Name', 'Size (Bytes)', 'Details', 'Reason', 'Input Index']
+  const rows = issues.map(({ category, item, details }) => [
+    escapeCSV(category),
+    escapeCSV(item.fileName),
+    String(item.fileSizeBytes),
+    escapeCSV(details),
+    escapeCSV(item.reason),
+    String(item.index),
+  ])
   return [headers.join(','), ...rows.map((r) => r.join(','))].join('\n')
 }
 
 /**
- * Export privacy-safe CSV representation of batch results.
+ * Export privacy-safe, human-oriented CSV representation of batch results in
+ * stable original input order, with `Result Category`, `Input Index`, and `Input ID` columns appended.
+ * Neutralizes leading spreadsheet formula prefixes (`=`, `+`, `-`, `@`, `\t`, `\r`)
+ * with a leading apostrophe (`'`) while retaining exact digest and numeric fields.
+ * For machine-readable consumption with unescaped field values, use `exportBatchJSON`.
  * Throws {@link BatchExportConflictError} if duplicate conflicting statement
  * identifiers are detected.
  */
@@ -737,9 +1140,10 @@ export function exportBatchCSV(
   profile: ExportPrivacyProfile = DEFAULT_EXPORT_PRIVACY_PROFILE,
 ): string {
   assertValidExportPrivacyProfile(profile)
+  const validated = validateBatchExportResults(results)
 
   if (profile === 'public') {
-    const clean = sanitizeBatchResults(results, 'public')
+    const clean = sanitizeBatchResults(validated, { profile: 'public' })
     const headers = [
       'Status',
       'Video Hash',
@@ -749,6 +1153,8 @@ export function exportBatchCSV(
       'Chain Status',
       'Size (Bytes)',
       'Duration (ms)',
+      'Result Category',
+      'Input Index',
     ]
 
     const rows = clean.map((item) => [
@@ -760,12 +1166,14 @@ export function exportBatchCSV(
       escapeCSV(item.chainStatus ?? ''),
       String(item.fileSizeBytes),
       item.durationMs !== null ? String(item.durationMs) : '',
+      escapeCSV(item.resultCategory),
+      String(item.inputIndex),
     ])
 
     return [headers.join(','), ...rows.map((r) => r.join(','))].join('\n')
   }
 
-  const clean = sanitizeBatchResults(results, 'owner-only')
+  const clean = sanitizeBatchResults(validated, { profile: 'owner-only' })
   const headers = [
     'File Name',
     'Size (Bytes)',
@@ -780,6 +1188,9 @@ export function exportBatchCSV(
     'Failure Reason',
     'Duration (ms)',
     'Issuer Note',
+    'Result Category',
+    'Input Index',
+    'Input ID',
   ]
 
   const rows = clean.map((item) => [
@@ -796,13 +1207,17 @@ export function exportBatchCSV(
     escapeCSV(item.failureReason ?? ''),
     item.durationMs !== null ? String(item.durationMs) : '',
     escapeCSV(item.issuerNote ?? ''),
+    escapeCSV(item.resultCategory),
+    String(item.inputIndex),
+    escapeCSV(item.id),
   ])
 
   return [headers.join(','), ...rows.map((r) => r.join(','))].join('\n')
 }
 
 /**
- * Export standalone collection of valid ProofManifest receipts from the batch.
+ * Export standalone collection of valid ProofManifest receipts from the batch
+ * in stable original input order.
  * Throws {@link BatchExportConflictError} if duplicate conflicting statement
  * identifiers are detected.
  */
@@ -810,8 +1225,8 @@ export function exportReceiptCollection(results: BatchItemResult[]): string {
   const validated = validateBatchExportResults(results)
   const manifests: ProofManifest[] = []
 
-  for (const item of results) {
-    if (item.manifest && item.status === 'manifest-valid') {
+  for (const item of orderBatchResults(validated)) {
+    if (item.manifest) {
       manifests.push(item.manifest)
     } else if (item.status === 'confirmed' && item.videoHash && item.metadataHash && item.tier) {
       manifests.push({
@@ -865,6 +1280,8 @@ export function exportBatchCheckpoint(checkpoint: BatchVerificationCheckpoint): 
     },
     files: checkpoint.files.map((f) => ({
       index: f.index,
+      inputIndex: f.inputIndex,
+      inputId: f.inputId,
       fileName: f.fileName,
       fileSizeBytes: f.fileSizeBytes,
       lastModified: f.lastModified,
@@ -934,6 +1351,8 @@ export function parseBatchCheckpoint(raw: string): BatchVerificationCheckpoint {
     if (
       !f ||
       typeof f.index !== 'number' ||
+      typeof f.inputIndex !== 'number' ||
+      !(f.inputId === null || typeof f.inputId === 'string') ||
       typeof f.fileName !== 'string' ||
       typeof f.fileSizeBytes !== 'number' ||
       typeof f.lastModified !== 'number' ||
@@ -961,6 +1380,31 @@ export function parseBatchCheckpoint(raw: string): BatchVerificationCheckpoint {
   }
 
   return cp as BatchVerificationCheckpoint
+}
+
+const FORMULA_PREFIX_RE = /^[=+\-@\t\r]/
+
+const KNOWN_BATCH_OUTCOMES: ReadonlySet<string> = new Set<BatchOutcome>([
+  'pending',
+  'hashing',
+  'processing',
+  'confirmed',
+  'revoked',
+  'metadata-only',
+  'database-only',
+  'manifest-valid',
+  'manifest-invalid',
+  'malformed',
+  'oversized',
+  'duplicate',
+  'error',
+  'unavailable',
+  'cancelled',
+])
+
+/** Maps a parsed status string to its category; unknown statuses count as failed. */
+function categoryForStatus(status: string): BatchResultCategory {
+  return KNOWN_BATCH_OUTCOMES.has(status) ? classifyBatchOutcome(status as BatchOutcome) : 'failed'
 }
 
 function escapeCSV(val: string): string {

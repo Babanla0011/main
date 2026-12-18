@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
-import { BadgeCheck, CheckCircle2, Loader2, Upload, XCircle } from 'lucide-react'
+import { BadgeCheck, CheckCircle2, Loader2, RefreshCw, RotateCcw, Trash2, Upload, XCircle } from 'lucide-react'
 import type { UseEvidenceReturn } from '../hooks/useEvidence'
 import { EVIDENCE_REPLACED_MESSAGE, TIERS } from '../hooks/useEvidence'
 import type { UseVerificationReturn } from '../hooks/useVerification'
@@ -8,10 +8,13 @@ import { EventList } from '../components/EventList'
 import { ShareVerificationLink } from '../components/ShareVerificationLink'
 import { VerifierSetStatusPanel } from '../components/VerifierSetStatusPanel'
 import { shortHash } from '../utils'
-import { useA11yStage } from '../hooks/useA11y'
+import { useA11yStage, useStageFocus } from '../hooks/useA11y'
 import ProvenanceCard from '../provenance/ProvenanceCard'
 import type { ProvenanceRecord } from '../provenance/provenanceModel'
 import { RedactionPreview } from '../components/RedactionPreview'
+import { ProofPreparationPreview } from '../components/ProofPreparationPreview'
+import { ExportPrivacySummary } from '../components/ExportPrivacySummary'
+import { buildExportPrivacySummary } from '../exportPrivacySummary'
 import {
   CONTRACT_NETWORK_PASSPHRASE,
   DELEGATION_SCOPE_REGISTER_SEAL,
@@ -28,6 +31,81 @@ import {
 
 const CONTRACT_ID = import.meta.env.VITE_HARPOCRATES_REGISTRY_ID ?? ''
 const STELLAR_STRKEY = /^[GC][A-Z2-7]{55}$/
+
+// ---------------------------------------------------------------------------
+// RecoveryBanner – persists interrupted-upload choices across navigation
+// ---------------------------------------------------------------------------
+
+type RecoveryBannerProps = {
+  session: InterruptedUploadSession
+  onResume: () => void
+  onDiscard: () => void
+}
+
+/**
+ * Shown when the user returns to the studio after an interrupted upload.
+ * The banner survives navigation because useEvidence lives in App, not in
+ * StudioView — the hook's state is never torn down when the view unmounts.
+ *
+ * Recovery choices:
+ *   resumable      → Resume + Discard buttons
+ *   source-changed → Discard only (auto-retry would use the wrong source hash)
+ *   expired        → Start over only (timestamp would be too old)
+ *   unrecoverable  → Start over only (server rejected the payload)
+ */
+function RecoveryBanner({ session, onResume, onDiscard }: RecoveryBannerProps) {
+  if (session.category === 'none') return null
+
+  const label = RECOVERY_CATEGORY_LABELS[session.category]
+  const description = RECOVERY_CATEGORY_DESCRIPTIONS[session.category]
+  const isResumable = session.category === 'resumable'
+
+  return (
+    <div
+      className="recovery-banner"
+      role="region"
+      aria-label="Interrupted upload recovery"
+      aria-live="polite"
+      aria-atomic="true"
+    >
+      <div className="recovery-banner__content">
+        <strong className="recovery-banner__heading">{label}</strong>
+        {session.fileName ? (
+          <span className="recovery-banner__filename" aria-label={`File: ${session.fileName}`}>
+            {session.fileName}
+          </span>
+        ) : null}
+        <p className="recovery-banner__description">{description}</p>
+      </div>
+      <div className="recovery-banner__actions" role="group" aria-label="Recovery actions">
+        {isResumable ? (
+          <button
+            type="button"
+            className="recovery-banner__resume"
+            onClick={onResume}
+            aria-label={`Resume upload${session.fileName ? ` of ${session.fileName}` : ''}`}
+          >
+            <RefreshCw size={14} aria-hidden="true" />
+            Resume
+          </button>
+        ) : null}
+        <button
+          type="button"
+          className="recovery-banner__discard"
+          onClick={onDiscard}
+          aria-label="Discard interrupted session and start over"
+        >
+          <Trash2 size={14} aria-hidden="true" />
+          {isResumable ? 'Discard' : 'Start over'}
+        </button>
+      </div>
+    </div>
+  )
+}
+
+// ---------------------------------------------------------------------------
+// StudioView
+// ---------------------------------------------------------------------------
 
 type Props = {
   wallet: string
@@ -56,10 +134,16 @@ export function StudioView({ wallet, evidence, verification, provenanceRecord }:
     proofPreparation,
     acknowledgedSensitiveFields = [],
     acknowledgeSensitiveFields,
+    evidenceChangeNotice = null,
+    clearEvidenceChangeNotice,
     registration,
     networkMismatch,
     networkMismatchRecovery = null,
     isCancellable,
+    admissionState,
+    isRejectedUpload = false,
+    isInvalidEvidence = false,
+    retryUpload = async () => {},
     review,
     reviewInvalidatedReason,
     openReview,
@@ -115,6 +199,92 @@ export function StudioView({ wallet, evidence, verification, provenanceRecord }:
   const stageHeadingRef = useRef<HTMLHeadingElement | null>(null)
   const registerActionRef = useRef<HTMLButtonElement | null>(null)
 
+  const [grantorAddress, setGrantorAddress] = useState('')
+  const [delegationStatus, setDelegationStatus] = useState<
+    'idle' | 'checking' | 'active' | 'expired' | 'wrong_scope' | 'missing' | 'invalid_address' | 'self_delegation' | 'error'
+  >('idle')
+  const [delegationExpiry, setDelegationExpiry] = useState<number | null>(null)
+  const [delegationError, setDelegationError] = useState<string | null>(null)
+
+  const trimmedGrantor = grantorAddress.trim()
+  // Delegation only applies to Tier 2/3; it must be confirmed in the review and stay active until submission.
+  const delegatedGrantor = selectedTier !== 'silent' && trimmedGrantor ? trimmedGrantor : undefined
+  const delegationBlocked = Boolean(delegatedGrantor) && delegationStatus !== 'active'
+
+  useEffect(() => {
+    if (selectedTier === 'silent' || !trimmedGrantor) {
+      setDelegationStatus('idle')
+      setDelegationExpiry(null)
+      setDelegationError(null)
+      return
+    }
+
+    if (!STELLAR_STRKEY.test(trimmedGrantor)) {
+      setDelegationStatus('invalid_address')
+      setDelegationExpiry(null)
+      setDelegationError('Grantor address must be a valid 56-character Stellar address (starting with G or C).')
+      return
+    }
+
+    if (wallet && trimmedGrantor.toUpperCase() === wallet.toUpperCase()) {
+      setDelegationStatus('self_delegation')
+      setDelegationExpiry(null)
+      setDelegationError('Grantor cannot be your own wallet address. Use direct registration instead.')
+      return
+    }
+
+    let isMounted = true
+    const requiredScope =
+      selectedTier === 'seal'
+        ? DELEGATION_SCOPE_REGISTER_SEAL
+        : DELEGATION_SCOPE_REGISTER_SOURCE
+
+    setDelegationStatus('checking')
+    setDelegationError(null)
+
+    async function checkDelegation() {
+      try {
+        const [active, record] = await Promise.all([
+          isDelegationActive(CONTRACT_ID, trimmedGrantor, wallet, requiredScope),
+          getDelegation(CONTRACT_ID, trimmedGrantor, wallet),
+        ])
+
+        if (!isMounted) return
+
+        if (!record) {
+          setDelegationStatus('missing')
+          setDelegationExpiry(null)
+          return
+        }
+
+        setDelegationExpiry(record.expiresAt)
+
+        if (active) {
+          setDelegationStatus('active')
+        } else {
+          const nowSeconds = Math.floor(Date.now() / 1000)
+          if (record.expiresAt <= nowSeconds) {
+            setDelegationStatus('expired')
+          } else if ((record.scope & requiredScope) !== requiredScope) {
+            setDelegationStatus('wrong_scope')
+          } else {
+            setDelegationStatus('missing')
+          }
+        }
+      } catch (err) {
+        if (!isMounted) return
+        setDelegationStatus('error')
+        setDelegationError(err instanceof Error ? err.message : 'Error checking delegation.')
+      }
+    }
+
+    void checkDelegation()
+
+    return () => {
+      isMounted = false
+    }
+  }, [trimmedGrantor, wallet, selectedTier])
+
   useStageFocus(stage, stageHeadingRef, registerActionRef)
 
   function handleStudioFileChange(nextFile: File | null) {
@@ -151,255 +321,6 @@ export function StudioView({ wallet, evidence, verification, provenanceRecord }:
     }
     void verifyEvidence(nextFile, wallet || undefined)
   }
-
-  const [grantorAddress, setGrantorAddress] = useState('')
-  const [delegationStatus, setDelegationStatus] = useState<
-    'idle' | 'checking' | 'active' | 'expired' | 'wrong_scope' | 'missing' | 'invalid_address' | 'self_delegation' | 'error'
-  >('idle')
-  const [delegationExpiry, setDelegationExpiry] = useState<number | null>(null)
-  const [delegationError, setDelegationError] = useState<string | null>(null)
-
-  const trimmedGrantor = grantorAddress.trim()
-
-  useEffect(() => {
-    if (selectedTier === 'silent' || !trimmedGrantor) {
-      setDelegationStatus('idle')
-      setDelegationExpiry(null)
-      setDelegationError(null)
-      return
-    }
-
-    if (!STELLAR_STRKEY.test(trimmedGrantor)) {
-      setDelegationStatus('invalid_address')
-      setDelegationExpiry(null)
-      setDelegationError('Grantor address must be a valid 56-character Stellar address (starting with G or C).')
-      return
-    }
-
-    if (wallet && trimmedGrantor.toUpperCase() === wallet.toUpperCase()) {
-      setDelegationStatus('self_delegation')
-      setDelegationExpiry(null)
-      setDelegationError('Grantor cannot be your own wallet address. Use direct registration instead.')
-      return
-    }
-
-    let isMounted = true
-    const requiredScope =
-      selectedTier === 'seal'
-        ? DELEGATION_SCOPE_REGISTER_SEAL
-        : DELEGATION_SCOPE_REGISTER_SOURCE
-
-    setDelegationStatus('checking')
-    setDelegationError(null)
-
-    async function checkDelegation() {
-      try {
-        const [active, record] = await Promise.all([
-          isDelegationActive(CONTRACT_ID, trimmedGrantor, wallet, requiredScope),
-          getDelegation(CONTRACT_ID, trimmedGrantor, wallet),
-        ])
-
-        if (!isMounted) return
-
-        if (!record) {
-          setDelegationStatus('missing')
-          setDelegationExpiry(null)
-          return
-        }
-
-        setDelegationExpiry(record.expiresAt)
-
-        if (active) {
-          setDelegationStatus('active')
-        } else {
-          const nowSeconds = Math.floor(Date.now() / 1000)
-          if (record.expiresAt <= nowSeconds) {
-            setDelegationStatus('expired')
-          } else if ((record.scope & requiredScope) !== requiredScope) {
-            setDelegationStatus('wrong_scope')
-          } else {
-            setDelegationStatus('missing')
-          }
-        }
-      } catch (err) {
-        if (!isMounted) return
-        setDelegationStatus('error')
-        setDelegationError(err instanceof Error ? err.message : 'Error checking delegation.')
-      }
-    }
-
-    void checkDelegation()
-
-    return () => {
-      isMounted = false
-    }
-  }, [trimmedGrantor, wallet, selectedTier])
-
-  const [grantorAddress, setGrantorAddress] = useState('')
-  const [delegationStatus, setDelegationStatus] = useState<
-    'idle' | 'checking' | 'active' | 'expired' | 'wrong_scope' | 'missing' | 'invalid_address' | 'self_delegation' | 'error'
-  >('idle')
-  const [delegationExpiry, setDelegationExpiry] = useState<number | null>(null)
-  const [delegationError, setDelegationError] = useState<string | null>(null)
-
-  const trimmedGrantor = grantorAddress.trim()
-
-  useEffect(() => {
-    if (selectedTier === 'silent' || !trimmedGrantor) {
-      setDelegationStatus('idle')
-      setDelegationExpiry(null)
-      setDelegationError(null)
-      return
-    }
-
-    if (!STELLAR_STRKEY.test(trimmedGrantor)) {
-      setDelegationStatus('invalid_address')
-      setDelegationExpiry(null)
-      setDelegationError('Grantor address must be a valid 56-character Stellar address (starting with G or C).')
-      return
-    }
-
-    if (wallet && trimmedGrantor.toUpperCase() === wallet.toUpperCase()) {
-      setDelegationStatus('self_delegation')
-      setDelegationExpiry(null)
-      setDelegationError('Grantor cannot be your own wallet address. Use direct registration instead.')
-      return
-    }
-
-    let isMounted = true
-    const requiredScope =
-      selectedTier === 'seal'
-        ? DELEGATION_SCOPE_REGISTER_SEAL
-        : DELEGATION_SCOPE_REGISTER_SOURCE
-
-    setDelegationStatus('checking')
-    setDelegationError(null)
-
-    async function checkDelegation() {
-      try {
-        const [active, record] = await Promise.all([
-          isDelegationActive(CONTRACT_ID, trimmedGrantor, wallet, requiredScope),
-          getDelegation(CONTRACT_ID, trimmedGrantor, wallet),
-        ])
-
-        if (!isMounted) return
-
-        if (!record) {
-          setDelegationStatus('missing')
-          setDelegationExpiry(null)
-          return
-        }
-
-        setDelegationExpiry(record.expiresAt)
-
-        if (active) {
-          setDelegationStatus('active')
-        } else {
-          const nowSeconds = Math.floor(Date.now() / 1000)
-          if (record.expiresAt <= nowSeconds) {
-            setDelegationStatus('expired')
-          } else if ((record.scope & requiredScope) !== requiredScope) {
-            setDelegationStatus('wrong_scope')
-          } else {
-            setDelegationStatus('missing')
-          }
-        }
-      } catch (err) {
-        if (!isMounted) return
-        setDelegationStatus('error')
-        setDelegationError(err instanceof Error ? err.message : 'Error checking delegation.')
-      }
-    }
-
-    void checkDelegation()
-
-    return () => {
-      isMounted = false
-    }
-  }, [trimmedGrantor, wallet, selectedTier])
-
-  const [grantorAddress, setGrantorAddress] = useState('')
-  const [delegationStatus, setDelegationStatus] = useState<
-    'idle' | 'checking' | 'active' | 'expired' | 'wrong_scope' | 'missing' | 'invalid_address' | 'self_delegation' | 'error'
-  >('idle')
-  const [delegationExpiry, setDelegationExpiry] = useState<number | null>(null)
-  const [delegationError, setDelegationError] = useState<string | null>(null)
-
-  const trimmedGrantor = grantorAddress.trim()
-
-  useEffect(() => {
-    if (selectedTier === 'silent' || !trimmedGrantor) {
-      setDelegationStatus('idle')
-      setDelegationExpiry(null)
-      setDelegationError(null)
-      return
-    }
-
-    if (!STELLAR_STRKEY.test(trimmedGrantor)) {
-      setDelegationStatus('invalid_address')
-      setDelegationExpiry(null)
-      setDelegationError('Grantor address must be a valid 56-character Stellar address (starting with G or C).')
-      return
-    }
-
-    if (wallet && trimmedGrantor.toUpperCase() === wallet.toUpperCase()) {
-      setDelegationStatus('self_delegation')
-      setDelegationExpiry(null)
-      setDelegationError('Grantor cannot be your own wallet address. Use direct registration instead.')
-      return
-    }
-
-    let isMounted = true
-    const requiredScope =
-      selectedTier === 'seal'
-        ? DELEGATION_SCOPE_REGISTER_SEAL
-        : DELEGATION_SCOPE_REGISTER_SOURCE
-
-    setDelegationStatus('checking')
-    setDelegationError(null)
-
-    async function checkDelegation() {
-      try {
-        const [active, record] = await Promise.all([
-          isDelegationActive(CONTRACT_ID, trimmedGrantor, wallet, requiredScope),
-          getDelegation(CONTRACT_ID, trimmedGrantor, wallet),
-        ])
-
-        if (!isMounted) return
-
-        if (!record) {
-          setDelegationStatus('missing')
-          setDelegationExpiry(null)
-          return
-        }
-
-        setDelegationExpiry(record.expiresAt)
-
-        if (active) {
-          setDelegationStatus('active')
-        } else {
-          const nowSeconds = Math.floor(Date.now() / 1000)
-          if (record.expiresAt <= nowSeconds) {
-            setDelegationStatus('expired')
-          } else if ((record.scope & requiredScope) !== requiredScope) {
-            setDelegationStatus('wrong_scope')
-          } else {
-            setDelegationStatus('missing')
-          }
-        }
-      } catch (err) {
-        if (!isMounted) return
-        setDelegationStatus('error')
-        setDelegationError(err instanceof Error ? err.message : 'Error checking delegation.')
-      }
-    }
-
-    void checkDelegation()
-
-    return () => {
-      isMounted = false
-    }
-  }, [trimmedGrantor, wallet, selectedTier])
 
   const shareLinkInput = useMemo((): VerificationShareLinkInput | null => {
     if (!proof?.videoHash || !proof.proofId || !proof.metadataHash || !CONTRACT_ID) return null
@@ -506,6 +427,56 @@ export function StudioView({ wallet, evidence, verification, provenanceRecord }:
           </div>
         ) : null}
 
+        {stateChangeExplanation ? (
+          <div
+            className="studio-state-notice"
+            role="status"
+            aria-live="polite"
+            aria-atomic="true"
+            data-testid="studio-evidence-change-notice"
+          >
+            <p>{stateChangeExplanation}</p>
+          </div>
+        ) : null}
+
+        {isRejectedUpload && admissionState ? (
+          <div className="admission-queue-banner" role="alert" data-testid="admission-queue-banner">
+            <div className="admission-queue-header">
+              <span className="admission-queue-icon" aria-hidden="true">⏳</span>
+              <strong data-testid="admission-queue-title">
+                Upload Queue & Admission State: Rejected ({admissionState.reason ? admissionState.reason.replace('_', ' ') : 'Capacity Limit'})
+              </strong>
+            </div>
+            <p className="admission-queue-message" data-testid="admission-queue-message">{admissionState.message}</p>
+            {admissionState.retryAfter != null ? (
+              <p className="admission-queue-retry-hint" data-testid="admission-queue-retry-hint">
+                Estimated queue wait: <strong>{admissionState.retryAfter}s</strong>.
+              </p>
+            ) : null}
+            {admissionState.retryable ? (
+              <button
+                type="button"
+                className="retry-upload-btn hero-secondary"
+                onClick={() => void retryUpload()}
+                aria-label="Retry upload"
+                data-testid="retry-upload-btn"
+              >
+                Retry Upload
+              </button>
+            ) : null}
+          </div>
+        ) : null}
+
+        {isInvalidEvidence ? (
+          <div className="invalid-evidence-banner" role="alert" data-testid="invalid-evidence-banner">
+            <div className="invalid-evidence-header">
+              <span className="invalid-evidence-icon" aria-hidden="true">⚠</span>
+              <strong>Invalid Evidence Payload</strong>
+            </div>
+            <p className="invalid-evidence-message" data-testid="invalid-evidence-message">{message}</p>
+          </div>
+        ) : null}
+
         {/* Recovery banner — visible whenever the user returns to the studio
             after an interrupted, cancelled, or failed upload.  It survives
             navigation because useEvidence state lives in App. */}
@@ -540,7 +511,7 @@ export function StudioView({ wallet, evidence, verification, provenanceRecord }:
           accept="video/*"
           tabIndex={-1}
           aria-hidden="true"
-          onChange={(event) => void handleEvidence(event.target.files?.[0] ?? null)}
+          onChange={(event) => handleStudioFileChange(event.target.files?.[0] ?? null)}
         />
 
         {stage === 'hashing' && hashProgress ? (
@@ -609,7 +580,11 @@ export function StudioView({ wallet, evidence, verification, provenanceRecord }:
                 type="text"
                 placeholder="G... or C... (leave empty for direct registration)"
                 value={grantorAddress}
-                onChange={(e) => setGrantorAddress(e.target.value)}
+                onChange={(e) => {
+                  setGrantorAddress(e.target.value)
+                  // The open review was confirmed for the previous grantor.
+                  if (review) closeReview()
+                }}
                 style={{
                   width: '100%',
                   minHeight: '38px',
@@ -676,6 +651,20 @@ export function StudioView({ wallet, evidence, verification, provenanceRecord }:
             ) : null}
           </div>
         )}
+
+        {stage === 'error' ? (
+          <div className="verify-actions" role="group" aria-label="Evidence studio error actions">
+            <button
+              type="button"
+              className="hero-secondary retry-action-btn"
+              onClick={() => void retryEvidence()}
+              aria-label="Retry evidence processing"
+            >
+              <RotateCcw size={14} aria-hidden="true" />
+              Retry evidence processing
+            </button>
+          </div>
+        ) : null}
 
         {isCancellable ? (
           <div className="verify-actions" role="group" aria-label="Evidence studio actions">
@@ -786,28 +775,13 @@ export function StudioView({ wallet, evidence, verification, provenanceRecord }:
           />
         ) : null}
 
-        <div className="action-row" style={{ display: 'flex', gap: '0.75rem', flexWrap: 'wrap' }}>
-          <button
-            className="primary-action"
-            type="button"
-            disabled={!proof || !!networkMismatch || isBusy || (selectedTier !== 'silent' && Boolean(trimmedGrantor) && delegationStatus !== 'active')}
-            aria-busy={isBusy || undefined}
-            onClick={() => void registerProof(wallet, selectedTier !== 'silent' && trimmedGrantor ? trimmedGrantor : undefined)}
-          >
-            {isBusy ? (
-              <Loader2 className="spin" size={18} aria-hidden="true" />
-            ) : (
-              <BadgeCheck size={18} aria-hidden="true" />
-            )}
-            {selectedTier !== 'silent' && trimmedGrantor ? 'Register proof (delegated)' : 'Register proof'}
-          </button>
-
-          {isProving ? (
-            <button
-              className="secondary-action"
-              type="button"
-              onClick={() => cancelProving()}
-              aria-label="Cancel silent witness proving"
+        {processedVideoUrl ? (
+          canExportArtifact ? (
+            <a
+              className="download-link"
+              href={processedVideoUrl}
+              download={proof?.fileName ?? 'harpocrates-evidence.mp4'}
+              aria-label={`Download ${proof?.fileName ?? 'evidence video'}`}
             >
               Download embedded evidence video
             </a>
@@ -881,24 +855,54 @@ export function StudioView({ wallet, evidence, verification, provenanceRecord }:
                   <code>{shortHash(review.proofId)}</code>
                 </dd>
               </div>
+              <div className="evidence-review__row">
+                <dt className="evidence-review__label">Registration</dt>
+                <dd className="evidence-review__value" data-testid="review-registration-mode">
+                  {review.grantor ? 'Delegated' : 'Direct'}
+                </dd>
+              </div>
+              {review.grantor ? (
+                <>
+                  <div className="evidence-review__row">
+                    <dt className="evidence-review__label">On behalf of (grantor)</dt>
+                    <dd className="evidence-review__value">
+                      <code data-testid="review-grantor">{review.grantor}</code>
+                    </dd>
+                  </div>
+                  <div className="evidence-review__row">
+                    <dt className="evidence-review__label">Delegate wallet</dt>
+                    <dd className="evidence-review__value">
+                      <code>{wallet || 'Not connected'}</code>
+                    </dd>
+                  </div>
+                </>
+              ) : null}
             </dl>
             <p className="evidence-review__footnote muted">
               Private seeds, witness proofs, and raw media remain local to this browser.
             </p>
             <div className="action-row" style={{ display: 'flex', gap: '0.75rem', flexWrap: 'wrap' }}>
               <button
+                ref={registerActionRef}
                 className="primary-action"
                 type="button"
-                disabled={!!networkMismatch || isBusy}
+                disabled={
+                  !proof ||
+                  !!networkMismatch ||
+                  !!networkMismatchRecovery ||
+                  isBusy ||
+                  delegationBlocked ||
+                  (review.grantor ?? undefined) !== delegatedGrantor
+                }
                 aria-busy={isBusy || undefined}
-                onClick={() => void registerProof(wallet)}
+                onClick={() => void registerProof(wallet, review.grantor ?? undefined)}
               >
                 {isBusy ? (
                   <Loader2 className="spin" size={18} aria-hidden="true" />
                 ) : (
                   <BadgeCheck size={18} aria-hidden="true" />
                 )}
-                Confirm &amp; register proof
+                {review.grantor ? 'Confirm & register proof (delegated)' : 'Confirm & register proof'}
               </button>
               <button
                 className="secondary-action"
@@ -913,11 +917,12 @@ export function StudioView({ wallet, evidence, verification, provenanceRecord }:
         ) : (
           <div className="action-row" style={{ display: 'flex', gap: '0.75rem', flexWrap: 'wrap' }}>
             <button
+              ref={registerActionRef}
               className="primary-action"
               type="button"
-              disabled={!proof || !!networkMismatch || isBusy}
+              disabled={!proof || !!networkMismatch || !!networkMismatchRecovery || isBusy || delegationBlocked}
               aria-busy={isBusy || undefined}
-              onClick={() => void openReview()}
+              onClick={() => void openReview(delegatedGrantor)}
             >
               {isBusy ? (
                 <Loader2 className="spin" size={18} aria-hidden="true" />
@@ -932,7 +937,7 @@ export function StudioView({ wallet, evidence, verification, provenanceRecord }:
                 className="secondary-action"
                 type="button"
                 onClick={() => cancelProving()}
-                aria-label="Cancel proof generation"
+                aria-label="Cancel proving"
               >
                 <XCircle size={18} aria-hidden="true" />
                 Cancel proving

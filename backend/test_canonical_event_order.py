@@ -47,6 +47,13 @@ def _clear_store() -> None:
     _INDEXED_EVENTS.clear()
 
 
+@pytest.fixture(autouse=True)
+def _isolate_indexed_events():
+    """Leave the shared in-memory store empty so later modules are unaffected."""
+    yield
+    _INDEXED_EVENTS.clear()
+
+
 def _ingest_event(
     *,
     tx_hash: str,

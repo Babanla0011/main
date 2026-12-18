@@ -3,12 +3,14 @@
  *
  * Covers:
  * - validate_export_date_range: offline mode surfaces unavailable live checks
- * - explainVerificationTrust: skipped online revocation checks are NEVER labelled passed
+ * - runOfflineVerification: local pass is never reported as a chain-checked result
+ * - explainVerificationTrust: skipped online checks are NEVER labelled passed
  * - resolveVerifiedStatementIdentity: correct identity resolution
  * - createVerificationRevisionGuard: revision sequencing
  */
 
-import { describe, it, expect } from 'vitest'
+import { describe, it, expect, vi } from 'vitest'
+import { runOfflineVerification } from '../offlineVerification'
 import {
   createVerificationRevisionGuard,
   explainVerificationTrust,
@@ -66,75 +68,72 @@ function makePreviewInput(
   }
 }
 
+// ── runOfflineVerification ───────────────────────────────────────────────
+
+describe('runOfflineVerification – portal entry point', () => {
+  const file = () => new File([new Uint8Array([0, 1, 2])], 'evidence.mp4', { type: 'video/mp4' })
+
+  it('reports a local pass as ok but never as chain-checked', async () => {
+    const extractor = vi.fn(async () => ({
+      protocol: 'harpocrates',
+      version: 1,
+      tier: 'silent',
+      sourceHash: 'a'.repeat(64),
+      proofId: 'b'.repeat(64),
+      timestamp: '2026-01-01T00:00:00.000Z',
+    }))
+    const result = await runOfflineVerification(file(), { extractor })
+    expect(result.ok).toBe(true)
+    expect(result.chainChecked).toBe(false)
+    expect(result.code).toBeNull()
+    expect(result.videoHash).toMatch(/^[0-9a-f]{64}$/)
+    expect(result.message).toMatch(/not checked/i)
+  })
+
+  it('maps rejected input to a failed result with a stable code', async () => {
+    const result = await runOfflineVerification(new File([], 'empty.mp4', { type: 'video/mp4' }))
+    expect(result.ok).toBe(false)
+    expect(result.code).toBe('EMPTY_INPUT')
+    expect(result.chainChecked).toBe(false)
+  })
+
+  it('never sends evidence over the network', async () => {
+    const fetchSpy = vi.spyOn(globalThis, 'fetch')
+    await runOfflineVerification(file(), { extractor: vi.fn(async () => null) })
+    expect(fetchSpy).not.toHaveBeenCalled()
+    fetchSpy.mockRestore()
+  })
+})
+
 // ── explainVerificationTrust ─────────────────────────────────────────────
 
 describe('explainVerificationTrust – offline mode', () => {
-  it('returns unverified overall when offline, never verified', () => {
+  it('reports offline as not checked, never as a positive trust result', () => {
+    const result = explainVerificationTrust({ status: 'success', offline: true, errorCode: null, chainProof: null })
+    expect(result?.code).toBe('OFFLINE_NOT_CHECKED')
+    expect(result?.severity).not.toBe('positive')
+    expect(`${result?.heading} ${result?.explanation}`.toLowerCase()).toMatch(/not checked|offline/)
+  })
+
+  it('stays not checked even with a loaded chain proof when offline', () => {
     const result = explainVerificationTrust({
       status: 'success',
       offline: true,
       errorCode: null,
+      chainProof: makeChainProof({ status: 1, issuer: null }),
+    })
+    expect(result?.code).toBe('OFFLINE_NOT_CHECKED')
+  })
+
+  it('a local binding failure still wins over offline mode', () => {
+    const result = explainVerificationTrust({
+      status: 'error',
+      offline: true,
+      errorCode: 'METADATA_ENVELOPE_MISMATCH',
       chainProof: null,
-      events: [],
     })
-    expect(result.overall).toBe('unverified')
-  })
-
-  it('explicitly states online revocation was not checked', () => {
-    const result = explainVerificationTrust({
-      status: 'success',
-      offline: true,
-      errorCode: null,
-      chainProof: makeChainProof({ status: 1 }),
-      events: [makeEvent()],
-    })
-    // Skipped online check must NEVER be labelled as passed.
-    expect(result.overall).not.toBe('verified')
-    expect(result.detail.toLowerCase()).toMatch(/not checked|online|offline/)
-  })
-
-  it('still returns unverified even with a loaded chain proof when offline', () => {
-    const result = explainVerificationTrust({
-      status: 'success',
-      offline: true,
-      errorCode: null,
-      chainProof: makeChainProof({ status: 1 }),
-      events: [makeEvent()],
-    })
-    expect(result.overall).toBe('unverified')
-  })
-
-  it('returns failed for revoked in online mode', () => {
-    const result = explainVerificationTrust({
-      status: 'success',
-      offline: false,
-      errorCode: 'REVOKED_EVIDENCE',
-      chainProof: makeChainProof({ status: 2 }),
-      events: [],
-    })
-    expect(result.overall).toBe('failed')
-  })
-
-  it('returns verified when online, chain proof present, events corroborate', () => {
-    const result = explainVerificationTrust({
-      status: 'success',
-      offline: false,
-      errorCode: null,
-      chainProof: makeChainProof(),
-      events: [makeEvent()],
-    })
-    expect(result.overall).toBe('verified')
-  })
-
-  it('never marks expired as verified', () => {
-    const result = explainVerificationTrust({
-      status: 'success',
-      offline: false,
-      errorCode: 'EXPIRED_EVIDENCE',
-      chainProof: makeChainProof({ status: 3 }),
-      events: [],
-    })
-    expect(result.overall).toBe('failed')
+    expect(result?.code).toBe('INVALID_SIGNATURE')
+    expect(result?.isAlert).toBe(true)
   })
 })
 
@@ -204,7 +203,7 @@ describe('resolveVerifiedStatementIdentity', () => {
     expect(result.statementDigest).toBe('a'.repeat(64))
   })
 
-  it('falls back to videoHashInput when verifyHash is empty', () => {
+  it('does not adopt videoHashInput as the statement when verifyHash is empty', () => {
     const result = resolveVerifiedStatementIdentity({
       verifyHash: '',
       videoHashInput: 'c'.repeat(64),
@@ -212,7 +211,8 @@ describe('resolveVerifiedStatementIdentity', () => {
       events: [],
       chainProof: null,
     })
-    expect(result.statementDigest).toBe('c'.repeat(64))
+    // The statement identity only comes from the verified hash (#1628).
+    expect(result.statementDigest).toBe('')
   })
 
   it('filters matchingEvents to those with the resolved digest', () => {

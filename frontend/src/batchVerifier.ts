@@ -16,7 +16,6 @@ export type BatchOutcome =
   | 'malformed'
   | 'oversized'
   | 'duplicate'
-  | 'unsupported'
   | 'error'
   | 'unavailable'
   | 'cancelled'
@@ -65,166 +64,15 @@ export type BatchConfig = {
 export const BATCH_CHECKPOINT_PROTOCOL = 'harpocrates-batch-checkpoint' as const
 export const BATCH_CHECKPOINT_VERSION = 1 as const
 
+/**
+ * Nonsecret fingerprint of one selected input, bound to its batch slot
+ * (`index`, position in input order), its original `inputIndex`, and its
+ * caller-supplied input `id` (null when the verifier generated the id).
+ */
 export type BatchFileFingerprint = {
   index: number
-  fileName: string
-  fileSizeBytes: number
-  lastModified: number
-  mimeType: string
-  sampleHash: string
-}
-
-export type BatchCheckpointPolicy = {
-  maxFileSizeBytes: number
-  maxTotalSizeBytes: number
-}
-
-export type BatchCheckpointNetworkContext = {
-  apiBase: string
-  contractId: string
-  network: string
-}
-
-export type BatchCheckpointCompletedItem = {
-  index: number
-  fileName: string
-  fileSizeBytes: number
-  status: BatchOutcome
-  videoHash: string | null
-  metadataHash: string | null
-  sourceHash: string | null
-  tier: string | null
-  chainStatus: string | null
-  message: string
-  duplicateOf: string | null
-  failureReason: string | null
-  durationMs: number | null
-}
-
-export type BatchVerificationCheckpoint = {
-  protocol: typeof BATCH_CHECKPOINT_PROTOCOL
-  version: typeof BATCH_CHECKPOINT_VERSION
-  createdAt: string
-  updatedAt: string
-  policy: BatchCheckpointPolicy
-  networkContext: BatchCheckpointNetworkContext
-  files: BatchFileFingerprint[]
-  completed: BatchCheckpointCompletedItem[]
-}
-
-export type CheckpointMismatchReason =
-  | 'invalid-format'
-  | 'policy-mismatch'
-  | 'network-mismatch'
-  | 'files-mismatch'
-
-export type CheckpointValidationResult =
-  | { ok: true }
-  | {
-      ok: false
-      reason: CheckpointMismatchReason
-      message: string
-    }
-
-export class BatchCheckpointError extends Error {
-  public readonly reason: CheckpointMismatchReason
-
-  constructor(reason: CheckpointMismatchReason, message: string) {
-    super(message)
-    this.name = 'BatchCheckpointError'
-    this.reason = reason
-  }
-}
-
-export type BatchRunOptions = {
-  checkpoint?: BatchVerificationCheckpoint
-  onCheckpoint?: (checkpoint: BatchVerificationCheckpoint) => void
-}
-
-export const BATCH_CHECKPOINT_PROTOCOL = 'harpocrates-batch-checkpoint' as const
-export const BATCH_CHECKPOINT_VERSION = 1 as const
-
-export type BatchFileFingerprint = {
-  index: number
-  fileName: string
-  fileSizeBytes: number
-  lastModified: number
-  mimeType: string
-  sampleHash: string
-}
-
-export type BatchCheckpointPolicy = {
-  maxFileSizeBytes: number
-  maxTotalSizeBytes: number
-}
-
-export type BatchCheckpointNetworkContext = {
-  apiBase: string
-  contractId: string
-  network: string
-}
-
-export type BatchCheckpointCompletedItem = {
-  index: number
-  fileName: string
-  fileSizeBytes: number
-  status: BatchOutcome
-  videoHash: string | null
-  metadataHash: string | null
-  sourceHash: string | null
-  tier: string | null
-  chainStatus: string | null
-  message: string
-  duplicateOf: string | null
-  failureReason: string | null
-  durationMs: number | null
-}
-
-export type BatchVerificationCheckpoint = {
-  protocol: typeof BATCH_CHECKPOINT_PROTOCOL
-  version: typeof BATCH_CHECKPOINT_VERSION
-  createdAt: string
-  updatedAt: string
-  policy: BatchCheckpointPolicy
-  networkContext: BatchCheckpointNetworkContext
-  files: BatchFileFingerprint[]
-  completed: BatchCheckpointCompletedItem[]
-}
-
-export type CheckpointMismatchReason =
-  | 'invalid-format'
-  | 'policy-mismatch'
-  | 'network-mismatch'
-  | 'files-mismatch'
-
-export type CheckpointValidationResult =
-  | { ok: true }
-  | {
-      ok: false
-      reason: CheckpointMismatchReason
-      message: string
-    }
-
-export class BatchCheckpointError extends Error {
-  public readonly reason: CheckpointMismatchReason
-
-  constructor(reason: CheckpointMismatchReason, message: string) {
-    super(message)
-    this.name = 'BatchCheckpointError'
-    this.reason = reason
-  }
-}
-
-export type BatchRunOptions = {
-  checkpoint?: BatchVerificationCheckpoint
-  onCheckpoint?: (checkpoint: BatchVerificationCheckpoint) => void
-}
-
-export const BATCH_CHECKPOINT_PROTOCOL = 'harpocrates-batch-checkpoint' as const
-export const BATCH_CHECKPOINT_VERSION = 1 as const
-
-export type BatchFileFingerprint = {
-  index: number
+  inputIndex: number
+  inputId: string | null
   fileName: string
   fileSizeBytes: number
   lastModified: number
@@ -360,7 +208,6 @@ export type BatchSummary = {
   unconfirmed: number
   manifests: number
   duplicates: number
-  unsupported: number
   errors: number
   cancelled: number
   verified: number
@@ -604,6 +451,34 @@ export function isCompletedBatchOutcome(status: BatchOutcome): boolean {
   return COMPLETED_OUTCOMES.has(status)
 }
 
+type NormalizedBatchInput = {
+  file: File
+  inputIndex: number
+  inputId: string | null
+  position: number
+}
+
+/**
+ * Resolves each input's identity (same rules as {@link BatchVerifier.runBatch})
+ * and returns them in canonical input order (by `inputIndex`, ties by position).
+ */
+function normalizeBatchInputs(inputs: readonly BatchInput[]): NormalizedBatchInput[] {
+  return inputs
+    .map((entry, position) => {
+      const isFile = entry instanceof File
+      return {
+        file: isFile ? entry : entry.file,
+        inputIndex:
+          !isFile && typeof entry.inputIndex === 'number' && Number.isFinite(entry.inputIndex)
+            ? entry.inputIndex
+            : position,
+        inputId: !isFile && entry.id ? entry.id : null,
+        position,
+      }
+    })
+    .sort((a, b) => a.inputIndex - b.inputIndex || a.position - b.position)
+}
+
 function normalizeApiBase(apiBase: string): string {
   return apiBase.trim().replace(/\/+$/, '')
 }
@@ -631,6 +506,7 @@ export async function computeFileFingerprint(
   file: File,
   index: number,
   signal?: AbortSignal,
+  identity: { inputIndex?: number; inputId?: string | null } = {},
 ): Promise<BatchFileFingerprint> {
   if (signal?.aborted) {
     throw new Error('Operation cancelled.')
@@ -661,6 +537,8 @@ export async function computeFileFingerprint(
 
   return {
     index,
+    inputIndex: identity.inputIndex ?? index,
+    inputId: identity.inputId ?? null,
     fileName: file.name,
     fileSizeBytes: file.size,
     lastModified: file.lastModified,
@@ -669,20 +547,27 @@ export async function computeFileFingerprint(
   }
 }
 
+/**
+ * Fingerprints every input in canonical input order, so fingerprint `index`
+ * matches the item's slot in the results returned by `runBatch`.
+ */
 export async function computeBatchFingerprints(
-  files: File[],
+  inputs: readonly BatchInput[],
   signal?: AbortSignal,
 ): Promise<BatchFileFingerprint[]> {
   const fingerprints: BatchFileFingerprint[] = []
-  for (let i = 0; i < files.length; i++) {
-    fingerprints.push(await computeFileFingerprint(files[i], i, signal))
+  const normalized = normalizeBatchInputs(inputs)
+  for (let i = 0; i < normalized.length; i++) {
+    const { file, inputIndex, inputId } = normalized[i]
+    fingerprints.push(await computeFileFingerprint(file, i, signal, { inputIndex, inputId }))
   }
   return fingerprints
 }
 
 /**
  * Builds a privacy-safe checkpoint containing only nonsecret file fingerprints,
- * policy/network context, and completed results.
+ * policy/network context, and completed results. `items` must be in canonical
+ * input order (as held by the verifier and returned by `runBatch`).
  */
 export function createBatchCheckpoint(
   files: BatchFileFingerprint[],
@@ -724,6 +609,8 @@ export function createBatchCheckpoint(
     networkContext: normalizeNetworkContext(config),
     files: files.map((f) => ({
       index: f.index,
+      inputIndex: f.inputIndex,
+      inputId: f.inputId,
       fileName: f.fileName,
       fileSizeBytes: f.fileSizeBytes,
       lastModified: f.lastModified,
@@ -734,9 +621,13 @@ export function createBatchCheckpoint(
   }
 }
 
+function isNullableString(value: unknown): value is string | null {
+  return value === null || typeof value === 'string'
+}
+
 /**
- * Validates that a checkpoint is well-formed and bound to the exact input files,
- * policy limits, and network context. Fails closed on any mismatch.
+ * Validates that a checkpoint is well-formed and bound to the exact input
+ * identities, policy limits, and network context. Fails closed on any mismatch.
  */
 export function validateBatchCheckpoint(
   checkpoint: unknown,
@@ -813,6 +704,8 @@ export function validateBatchCheckpoint(
     if (
       !actual ||
       actual.index !== expected.index ||
+      actual.inputIndex !== expected.inputIndex ||
+      actual.inputId !== expected.inputId ||
       actual.fileName !== expected.fileName ||
       actual.fileSizeBytes !== expected.fileSizeBytes ||
       actual.lastModified !== expected.lastModified ||
@@ -837,7 +730,19 @@ export function validateBatchCheckpoint(
       entry.index >= files.length ||
       seenIndices.has(entry.index) ||
       typeof entry.status !== 'string' ||
-      !isCompletedBatchOutcome(entry.status as BatchOutcome)
+      !isCompletedBatchOutcome(entry.status as BatchOutcome) ||
+      // Restored entries are copied into results, so they must describe the bound input.
+      entry.fileName !== files[entry.index].fileName ||
+      entry.fileSizeBytes !== files[entry.index].fileSizeBytes ||
+      typeof entry.message !== 'string' ||
+      !isNullableString(entry.videoHash) ||
+      !isNullableString(entry.metadataHash) ||
+      !isNullableString(entry.sourceHash) ||
+      !isNullableString(entry.tier) ||
+      !isNullableString(entry.chainStatus) ||
+      !isNullableString(entry.duplicateOf) ||
+      !isNullableString(entry.failureReason) ||
+      !(entry.durationMs === null || (typeof entry.durationMs === 'number' && Number.isFinite(entry.durationMs)))
     ) {
       return {
         ok: false,
@@ -872,7 +777,7 @@ export async function computeChunkedSha256(
     return hex(digest)
   }
 
-  // For larger files, read in chunks to allow responsive cancellation and avoid UI hide
+  // For larger files, read in chunks to allow responsive cancellation and avoid UI freeze
   let offset = 0
   const chunks: Uint8Array[] = []
   let totalRead = 0
@@ -972,6 +877,12 @@ type HashClaim = {
   verificationPromise: Promise<void>
 }
 
+type RunBatchResult = {
+  items: BatchItemResult[]
+  summary: BatchSummary
+  checkpoint: BatchVerificationCheckpoint
+}
+
 /**
  * Worker pool class for managing batch verification with bounded concurrency,
  * resource safety, and stable input-order result association regardless of
@@ -982,10 +893,9 @@ export class BatchVerifier {
   private items: BatchItemResult[] = []
   private abortController: AbortController | null = null
   private itemAbortControllers = new Map<string, AbortController>()
-  private cancelledItemIds = new Set<string>()
   private onProgressCallback?: (progress: BatchProgress, items: BatchItemResult[]) => void
   private onCheckpointCallback?: (checkpoint: BatchVerificationCheckpoint) => void
-  private processedHashes = new Map<string, string>() // videoHash -> itemId
+  private hashClaims = new Map<string, HashClaim>()
   private accumulatedTotalBytes = 0
   private currentFingerprints: BatchFileFingerprint[] = []
   private checkpointCreatedAt: string | null = null
@@ -1026,55 +936,85 @@ export class BatchVerifier {
     )
   }
 
+  /**
+   * Advisory preflight report over this verifier's limits. Read-only: it never
+   * changes item state, so runBatch keeps its hash-based dedup and limits.
+   */
+  public runPreflight(files: File[]): BatchPreflightReport {
+    return runBatchPreflight(files, this.config)
+  }
+
   public cancel(): void {
-    if (this.abortController?.signal.aborted) {
-      return
-    }
     if (this.abortController) {
       this.abortController.abort()
-    }
-    for (const controller of this.itemAbortControllers.values()) {
-      controller.abort()
     }
     for (const item of this.items) {
       if (item.status === 'pending' || item.status === 'hashing' || item.status === 'processing') {
         item.status = 'cancelled'
         item.message = 'Cancelled by user.'
         item.failureReason = 'Batch execution was aborted by user request.'
+        this.releaseHashClaim(item)
       }
     }
     this.notifyProgress(true, true)
   }
 
+  /**
+   * Cancels a single queued (`pending`) or active (`hashing` / `processing`) item
+   * without stopping unrelated items in the batch.
+   * Returns true if the item was cancelled, or false if not found or already terminal.
+   */
+  public cancelItem(itemId: string): boolean {
+    const item = this.items.find((entry) => entry.id === itemId)
+    if (!item) {
+      return false
+    }
+    if (item.status !== 'pending' && item.status !== 'hashing' && item.status !== 'processing') {
+      return false
+    }
+
+    item.status = 'cancelled'
+    item.message = 'Cancelled by user.'
+    item.failureReason = 'Item verification was cancelled by user request.'
+    this.releaseHashClaim(item)
+    this.itemAbortControllers.get(itemId)?.abort()
+
+    this.notifyProgress(this.abortController?.signal.aborted ?? false, false)
+    return true
+  }
+
   public async resumeBatch(
-    files: File[],
+    inputs: readonly BatchInput[],
     checkpoint: BatchVerificationCheckpoint,
     onProgress?: (progress: BatchProgress, items: BatchItemResult[]) => void,
     options?: Omit<BatchRunOptions, 'checkpoint'>,
-  ): Promise<{ items: BatchItemResult[]; summary: BatchSummary; checkpoint: BatchVerificationCheckpoint }> {
-    return this.runBatch(files, onProgress, { ...options, checkpoint })
+  ): Promise<RunBatchResult> {
+    return this.runBatch(inputs, onProgress, { ...options, checkpoint })
   }
 
+  /**
+   * Verifies a batch of selected files or {@link BatchInputItem} descriptors
+   * with bounded concurrency.
+   *
+   * Results delivered to `onProgress` and returned on resolution are always
+   * associated with their original selected input identities (`id` and
+   * `inputIndex`) and ordered by `inputIndex`, never by worker completion order.
+   *
+   * When `options.checkpoint` is given, it is validated against the inputs'
+   * fingerprints, policy, and network context before any verifier state
+   * changes; completed entries are restored instead of being re-verified.
+   */
   public async runBatch(
-    files: File[],
-    checkpoint: BatchVerificationCheckpoint,
+    inputs: readonly BatchInput[],
     onProgress?: (progress: BatchProgress, items: BatchItemResult[]) => void,
     options?: BatchRunOptions,
-  ): Promise<{ items: BatchItemResult[]; summary: BatchSummary; checkpoint: BatchVerificationCheckpoint }> {
-    if (onProgress) {
-      this.onProgressCallback = onProgress
-    }
-    if (options?.onCheckpoint) {
-      this.onCheckpointCallback = options.onCheckpoint
-    }
-
+  ): Promise<RunBatchResult> {
+    // Installed before the first await so cancel() stays effective during fingerprinting.
     this.abortController = new AbortController()
     const signal = this.abortController.signal
 
-    // Compute nonsecret input file fingerprints upfront
-    const fingerprints = await computeBatchFingerprints(files)
-
-    // Fail-closed checkpoint validation before mutating state
+    // Fail-closed checkpoint validation before mutating any item or claim state
+    const fingerprints = await computeBatchFingerprints(inputs)
     const restoredByIndex = new Map<number, BatchCheckpointCompletedItem>()
     if (options?.checkpoint) {
       const validation = validateBatchCheckpoint(options.checkpoint, fingerprints, this.config)
@@ -1086,44 +1026,25 @@ export class BatchVerifier {
       }
     }
 
-    // Initialize item results
+    if (onProgress) {
+      this.onProgressCallback = onProgress
+    }
+    if (options?.onCheckpoint) {
+      this.onCheckpointCallback = options.onCheckpoint
+    }
+
+    // Initialize item results bound to their original selected input identities
     const startTime = performance.now()
-    this.processedHashes.clear()
+    this.hashClaims.clear()
     this.itemAbortControllers.clear()
-    this.cancelledItemIds.clear()
     this.accumulatedTotalBytes = 0
     this.currentFingerprints = fingerprints
     this.checkpointCreatedAt = options?.checkpoint?.createdAt ?? new Date().toISOString()
 
-    this.items = files.map((file, idx) => {
-      const id = `item-${idx}-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`
-      const restored = restoredByIndex.get(idx)
-      if (restored) {
-        if (restored.videoHash && restored.status !== 'duplicate') {
-          this.processedHashes.set(restored.videoHash, id)
-        }
-        return {
-          id,
-          file,
-          fileName: restored.fileName,
-          fileSizeBytes: restored.fileSizeBytes,
-          status: restored.status,
-          videoHash: restored.videoHash,
-          metadataHash: restored.metadataHash,
-          sourceHash: restored.sourceHash,
-          tier: restored.tier,
-          chainStatus: restored.chainStatus,
-          message: restored.message,
-          events: [],
-          chainProof: null,
-          duplicateOf: restored.duplicateOf,
-          manifest: null,
-          durationMs: restored.durationMs,
-          failureReason: restored.failureReason,
-        }
-      }
-      return {
-        id,
+    const batchNonce = `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`
+    const initialItems: BatchItemResult[] = normalizeBatchInputs(inputs).map(
+      ({ file, inputIndex, inputId, position }) => ({
+        id: inputId ?? `item-${position}-${batchNonce}`,
         inputIndex,
         file,
         fileName: file.name,
@@ -1141,33 +1062,11 @@ export class BatchVerifier {
         manifest: null,
         durationMs: null,
         failureReason: null,
-      }
+      }),
+    )
 
-      // Check preflight flags upfront before any worker or hashing
-      if (unsupMap.has(idx)) {
-        const u = unsupMap.get(idx)!
-        item.status = 'unsupported'
-        item.message = u.reason
-        item.failureReason = u.reason
-      } else if (dupMap.has(idx)) {
-        const d = dupMap.get(idx)!
-        item.status = 'duplicate'
-        item.duplicateOf = d.duplicateOf
-        item.message = d.reason
-        item.failureReason = d.reason
-      } else if (overMap.has(idx)) {
-        const o = overMap.get(idx)!
-        item.status = 'oversized'
-        item.message = o.reason
-        item.failureReason = o.reason
-      }
-
-      return item
-    })
-
-    this.accumulatedTotalBytes = this.items
-      .filter((i) => i.status === 'pending')
-      .reduce((sum, i) => sum + i.fileSizeBytes, 0)
+    this.items = orderBatchResults(initialItems)
+    this.restoreCompletedItems(restoredByIndex)
 
     this.notifyProgress(false, false)
 
@@ -1175,6 +1074,7 @@ export class BatchVerifier {
     let currentBatchBytes = 0
     for (const item of this.items) {
       if (item.status !== 'pending') {
+        // Restored item: it counted toward the total in the original run unless it was oversized.
         if (item.status !== 'oversized') {
           currentBatchBytes += item.fileSizeBytes
         }
@@ -1204,7 +1104,7 @@ export class BatchVerifier {
     this.accumulatedTotalBytes = currentBatchBytes
     this.notifyProgress(false, false)
 
-    // Execute with bounded concurrency
+    // Execute with bounded concurrency while writing back to fixed input slots
     const queue = this.items.filter((item) => item.status === 'pending')
     const concurrency = Math.max(1, Math.min(8, this.config.maxConcurrency))
 
@@ -1213,13 +1113,23 @@ export class BatchVerifier {
         if (signal.aborted) break
         const item = queue.shift()
         if (!item) break
-        if (item.status === 'cancelled' || this.cancelledItemIds.has(item.id)) {
-          continue
+        // Cancelled via cancelItem() while still queued
+        if (item.status === 'cancelled') continue
+
+        const itemController = new AbortController()
+        this.itemAbortControllers.set(item.id, itemController)
+        const onBatchAbort = () => itemController.abort()
+        signal.addEventListener('abort', onBatchAbort, { once: true })
+
+        try {
+          await this.processItem(item, itemController.signal)
+        } finally {
+          signal.removeEventListener('abort', onBatchAbort)
+          this.itemAbortControllers.delete(item.id)
         }
 
-        await this.processItem(item, signal)
         this.emitCheckpoint()
-        this.notifyProgress(false, queue.length === 0)
+        this.notifyProgress(signal.aborted, false)
       }
     }
 
@@ -1248,34 +1158,87 @@ export class BatchVerifier {
     this.emitCheckpoint(checkpoint)
     this.notifyProgress(signal.aborted, true)
 
-    return { items: [...this.items], summary, checkpoint }
+    return { items: this.snapshotItems(), summary, checkpoint }
+  }
+
+  /**
+   * Copies validated checkpoint entries into their bound item slots and
+   * rebuilds hash claims so new items still deduplicate against restored ones.
+   * A restored duplicate whose canonical item was not completed is left
+   * pending and verified again, since it has no claim to attach to.
+   */
+  private restoreCompletedItems(restoredByIndex: Map<number, BatchCheckpointCompletedItem>): void {
+    const restore = (item: BatchItemResult, entry: BatchCheckpointCompletedItem) => {
+      item.status = entry.status
+      item.videoHash = entry.videoHash
+      item.metadataHash = entry.metadataHash
+      item.sourceHash = entry.sourceHash
+      item.tier = entry.tier
+      item.chainStatus = entry.chainStatus
+      item.message = entry.message
+      item.duplicateOf = entry.duplicateOf
+      item.failureReason = entry.failureReason
+      item.durationMs = entry.durationMs
+    }
+
+    const duplicates: Array<[BatchItemResult, BatchCheckpointCompletedItem]> = []
+    for (const [index, entry] of restoredByIndex) {
+      const item = this.items[index]
+      if (entry.status === 'duplicate') {
+        duplicates.push([item, entry])
+        continue
+      }
+      restore(item, entry)
+      // Manifest receipts never claimed a hash in the original run, so restored ones must not either.
+      if (entry.videoHash && !item.file.name.endsWith('.json') && item.file.type !== 'application/json') {
+        if (!this.hashClaims.has(entry.videoHash)) {
+          this.hashClaims.set(entry.videoHash, {
+            owner: item,
+            duplicates: [],
+            verificationPromise: Promise.resolve(),
+          })
+        }
+      }
+    }
+
+    for (const [item, entry] of duplicates) {
+      const claim = entry.videoHash ? this.hashClaims.get(entry.videoHash) : undefined
+      if (!claim) continue
+      restore(item, entry)
+      claim.duplicates.push(item)
+    }
+  }
+
+  /** Releases the hash claim owned by an item that will never finish verification. */
+  private releaseHashClaim(item: BatchItemResult): void {
+    if (item.videoHash && this.hashClaims.get(item.videoHash)?.owner === item) {
+      this.hashClaims.delete(item.videoHash)
+    }
+  }
+
+  private markCancelled(item: BatchItemResult, stageMessage: string, itemStart: number): void {
+    // cancelItem() / cancel() already recorded the user-facing reason
+    if (item.status !== 'cancelled') {
+      item.status = 'cancelled'
+      item.message = stageMessage
+      item.failureReason = 'Batch execution was aborted by user request.'
+    }
+    this.releaseHashClaim(item)
+    item.durationMs = performance.now() - itemStart
   }
 
   private async processItem(item: BatchItemResult, signal: AbortSignal): Promise<void> {
     const itemStart = performance.now()
-    const isItemCancelled = () => signal.aborted || this.cancelledItemIds.has(item.id)
-    const markCancelled = (stageMessage: string) => {
-      if (item.videoHash && this.processedHashes.get(item.videoHash) === item.id) {
-        this.processedHashes.delete(item.videoHash)
-      }
-      item.status = 'cancelled'
-      item.message = this.cancelledItemIds.has(item.id) ? 'Cancelled by user.' : stageMessage
-      item.failureReason = this.cancelledItemIds.has(item.id)
-        ? 'Item verification was cancelled by user request.'
-        : 'Batch execution was aborted by user request.'
-      item.durationMs = performance.now() - itemStart
-    }
-
     try {
-      if (isItemCancelled()) {
-        markCancelled('Cancelled before starting.')
+      if (signal.aborted) {
+        this.markCancelled(item, 'Cancelled before starting.', itemStart)
         return
       }
 
       // Check if item is a standalone JSON proof manifest receipt
       const manifest = await tryParseManifest(item.file)
-      if (isItemCancelled()) {
-        markCancelled('Cancelled during manifest parsing.')
+      if (signal.aborted) {
+        this.markCancelled(item, 'Cancelled during manifest parsing.', itemStart)
         return
       }
       if (manifest) {
@@ -1298,8 +1261,8 @@ export class BatchVerifier {
               manifest.videoHash,
               this.config.wallet,
             )
-            if (isItemCancelled()) {
-              markCancelled('Cancelled during manifest chain check.')
+            if (signal.aborted) {
+              this.markCancelled(item, 'Cancelled during manifest chain check.', itemStart)
               return
             }
             item.chainProof = chainProof
@@ -1311,8 +1274,8 @@ export class BatchVerifier {
               }
             }
           } catch {
-            if (isItemCancelled()) {
-              markCancelled('Cancelled during manifest chain check.')
+            if (signal.aborted) {
+              this.markCancelled(item, 'Cancelled during manifest chain check.', itemStart)
               return
             }
             // Non-fatal for manifest check
@@ -1331,24 +1294,93 @@ export class BatchVerifier {
       const videoHash = await computeChunkedSha256(item.file, signal)
       item.videoHash = videoHash
 
-      if (isItemCancelled()) {
-        markCancelled('Cancelled during hashing.')
+      if (signal.aborted) {
+        this.markCancelled(item, 'Cancelled during hashing.', itemStart)
         return
       }
 
-      // Duplicate Check
-      if (this.processedHashes.has(videoHash)) {
-        const existingId = this.processedHashes.get(videoHash)!
-        const originalItem = this.items.find((i) => i.id === existingId)
-        item.status = 'duplicate'
-        item.duplicateOf = originalItem ? originalItem.fileName : existingId
-        item.message = `Duplicate file detected (identical hash to ${item.duplicateOf}).`
+      // Duplicate Check — deterministic by original inputIndex, not completion order.
+      // Loops because a claim owner cancelled mid-verification releases its hash.
+      for (;;) {
+        const existingClaim = this.hashClaims.get(videoHash)
+        if (!existingClaim) {
+          const verificationPromise = this.runVerification(item, signal, itemStart)
+          this.hashClaims.set(videoHash, {
+            owner: item,
+            duplicates: [],
+            verificationPromise,
+          })
+          await verificationPromise
+          return
+        }
+
+        // Await the owner's single verification pass before settling this item.
+        await existingClaim.verificationPromise
+        if (signal.aborted) {
+          this.markCancelled(item, 'Cancelled.', itemStart)
+          return
+        }
+        if (this.hashClaims.get(videoHash) !== existingClaim) {
+          continue
+        }
+
+        if (this.compareInputOrder(item, existingClaim.owner) < 0) {
+          // An item with a later inputIndex hashed first; transfer canonical
+          // ownership of its single verification pass to this earlier item.
+          const previousOwner = existingClaim.owner
+          item.videoHash = previousOwner.videoHash ?? videoHash
+          item.metadataHash = previousOwner.metadataHash
+          item.sourceHash = previousOwner.sourceHash
+          item.tier = previousOwner.tier
+          item.chainProof = previousOwner.chainProof
+          item.chainStatus = previousOwner.chainStatus
+          item.status = previousOwner.status
+          item.message = previousOwner.message
+          item.events = [...previousOwner.events]
+          item.failureReason = previousOwner.failureReason
+          item.duplicateOf = null
+          item.durationMs = performance.now() - itemStart
+
+          previousOwner.metadataHash = null
+          previousOwner.sourceHash = null
+          previousOwner.tier = null
+          previousOwner.chainProof = null
+          previousOwner.chainStatus = null
+          previousOwner.events = []
+          previousOwner.failureReason = null
+          existingClaim.duplicates.push(previousOwner)
+          existingClaim.owner = item
+
+          for (const dup of existingClaim.duplicates) {
+            dup.status = 'duplicate'
+            dup.duplicateOf = item.fileName
+            dup.message = `Duplicate file detected (identical hash to ${item.fileName}).`
+          }
+          return
+        }
+
+        this.markAsDuplicate(item, existingClaim.owner, itemStart)
+        existingClaim.duplicates.push(item)
+        return
+      }
+    } catch (err) {
+      if (signal.aborted) {
+        this.markCancelled(item, 'Cancelled.', itemStart)
+      } else {
+        item.status = 'error'
+        item.message = err instanceof Error ? err.message : 'Unknown error.'
+        item.failureReason = item.message
         item.durationMs = performance.now() - itemStart
-        return
       }
+    }
+  }
 
-      this.processedHashes.set(videoHash, item.id)
-
+  private async runVerification(
+    item: BatchItemResult,
+    signal: AbortSignal,
+    itemStart: number,
+  ): Promise<void> {
+    try {
       // Verification Flow
       item.status = 'processing'
       item.message = 'Extracting stego metadata and checking Stellar registry...'
@@ -1357,41 +1389,69 @@ export class BatchVerifier {
       const result = await verifyArtifact({
         apiBase: this.config.apiBase,
         contractId: this.config.contractId,
-        wallet: this.config.wallet,
         file: item.file,
-        videoHash,
+        wallet: this.config.wallet,
+        videoHash: item.videoHash ?? '',
         signal,
       })
 
-      if (isItemCancelled()) {
-        markCancelled('Cancelled during verification.')
+      if (signal.aborted) {
+        this.markCancelled(item, 'Cancelled during verification.', itemStart)
         return
       }
 
-      item.events = result.events
-      item.chainProof = result.chainProof
-      item.metadataHash = result.chainProof?.metadataHash ?? null
-      item.sourceHash = result.chainProof?.sourceHash ?? null
-      item.tier = result.events[0]?.tier ?? null
-      item.chainStatus = result.chainProof
-        ? result.chainProof.status === 2
-          ? 'Revoked'
-          : 'Active'
-        : null
       item.status = result.outcome
       item.message = result.message
-      item.failureReason = classifyBatchOutcome(result.outcome) === 'failed' ? result.message : null
-      item.durationMs = performance.now() - itemStart
+      item.events = [...result.events]
+      item.chainProof = result.chainProof
+      if (result.chainProof) {
+        item.tier = String(result.chainProof.tier)
+        item.metadataHash = result.chainProof.metadataHash
+        item.chainStatus = result.chainProof.status === 2 ? 'Revoked' : 'Active'
+      }
+
+      if (result.outcome === 'malformed') {
+        item.failureReason = 'Embedded Harpocrates stego metadata missing or corrupted.'
+      } else if (result.outcome === 'unavailable') {
+        item.failureReason = 'Stego extraction backend or Soroban RPC network unavailable.'
+      }
     } catch (err) {
-      if (isItemCancelled()) {
-        markCancelled('Cancelled.')
+      if (signal.aborted || (err instanceof Error && err.message.includes('cancelled'))) {
+        if (item.status !== 'cancelled') {
+          item.status = 'cancelled'
+          item.message = 'Cancelled by user.'
+          item.failureReason = 'Batch execution aborted.'
+        }
+        this.releaseHashClaim(item)
       } else {
         item.status = 'error'
-        item.message = err instanceof Error ? err.message : 'Unknown error.'
+        item.message = err instanceof Error ? err.message : 'Unknown verification failure.'
         item.failureReason = item.message
-        item.durationMs = performance.now() - itemStart
       }
+    } finally {
+      item.durationMs = performance.now() - itemStart
     }
+  }
+
+  private compareInputOrder(a: BatchItemResult, b: BatchItemResult): number {
+    const aIdx = typeof a.inputIndex === 'number' && Number.isFinite(a.inputIndex) ? a.inputIndex : Number.MAX_SAFE_INTEGER
+    const bIdx = typeof b.inputIndex === 'number' && Number.isFinite(b.inputIndex) ? b.inputIndex : Number.MAX_SAFE_INTEGER
+    if (aIdx !== bIdx) return aIdx - bIdx
+    return this.items.indexOf(a) - this.items.indexOf(b)
+  }
+
+  private markAsDuplicate(item: BatchItemResult, originalItem: BatchItemResult, itemStart: number): void {
+    item.status = 'duplicate'
+    item.duplicateOf = originalItem.fileName
+    item.message = `Duplicate file detected (identical hash to ${item.duplicateOf}).`
+    item.durationMs = performance.now() - itemStart
+  }
+
+  private snapshotItems(): BatchItemResult[] {
+    return orderBatchResults(this.items).map((item) => ({
+      ...item,
+      events: [...item.events],
+    }))
   }
 
   private computeSummary(durationMs: number): BatchSummary {
@@ -1402,18 +1462,16 @@ export class BatchVerifier {
       unconfirmed: 0,
       manifests: 0,
       duplicates: 0,
-      unsupported: 0,
       errors: 0,
       cancelled: 0,
       verified: 0,
       skipped: 0,
       failed: 0,
-      totalBytes: 0,
+      totalBytes: this.items.reduce((acc, item) => acc + item.fileSizeBytes, 0),
       durationMs,
     }
 
     for (const item of this.items) {
-      summary.totalBytes += item.fileSizeBytes
       const category = classifyBatchOutcome(item.status)
       if (category === 'verified') {
         summary.verified++
@@ -1430,24 +1488,24 @@ export class BatchVerifier {
         case 'revoked':
           summary.revoked++
           break
+        case 'metadata-only':
+        case 'database-only':
+          summary.unconfirmed++
+          break
         case 'manifest-valid':
-        case 'manifest-invalid':
           summary.manifests++
           break
         case 'duplicate':
           summary.duplicates++
           break
-        case 'cancelled':
-          summary.cancelled++
-          break
-        case 'error':
-        case 'malformed':
         case 'oversized':
-        case 'unavailable':
+        case 'malformed':
+        case 'manifest-invalid':
+        case 'error':
           summary.errors++
           break
-        default:
-          summary.unconfirmed++
+        case 'cancelled':
+          summary.cancelled++
           break
       }
     }
@@ -1492,6 +1550,6 @@ export class BatchVerifier {
       isDone: isDone || completedFiles === totalFiles,
     }
 
-    this.onProgressCallback(progress, [...this.items])
+    this.onProgressCallback(progress, this.snapshotItems())
   }
 }

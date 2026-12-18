@@ -191,25 +191,12 @@ class C2paHarpocratesBinding:
 
 
 @dataclass
-@dataclass(repr=False)
 class C2paUnknownAssertion:
-    """An assertion whose label or content is not recognised by this version.
-
-    The raw payload is kept on ``.data`` for full-fidelity consumers, but the
-    ``repr`` deliberately omits it: unknown ingredient data may carry
-    privacy-sensitive material (source locations, identifying metadata) and
-    the string form must never surface it.
-    """
+    """An assertion whose label or content is not recognised by this version."""
 
     label: str
-    data: Any
+    data: Any = field(repr=False)  # may hold ingredient locations/identities (#1100)
     unsupported_semantics: bool = True
-
-    def __repr__(self) -> str:  # noqa: D105
-        return (
-            f"C2paUnknownAssertion(label={self.label!r}, "
-            f"unsupported_semantics={self.unsupported_semantics!r})"
-        )
 
 @dataclass(frozen=True)
 class PrivacyFlags:

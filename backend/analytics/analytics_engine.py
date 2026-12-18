@@ -374,7 +374,7 @@ class AnalyticsEngine:
                         event = transition_event_state(event, EventLifecycleState.CONSENT_PENDING)
                     event.annotations["consent_grace"] = "true"
 
-
+        replay_enabled = True
         if self.config is not None and hasattr(self.config, "features"):
             replay_enabled = getattr(self.config.features, "session_replay_protection_enabled", True)
 

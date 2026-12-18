@@ -71,9 +71,9 @@ function envelopeXdrContainsContractId(xdrBytes: Uint8Array, contractId: string)
 
 function tryParseEnvelope(envelope: xdr.TransactionEnvelope): { operationCount: number } | null {
   try {
-    if (envelope.switch() !== xdr.EnvelopeType.envelopeTypeTx()) return null
-    const tx = (envelope as unknown as { tx(): xdr.Transaction }).tx()
-    return { operationCount: tx.operations().length }
+    // stellar-sdk 17 exposes the union as a tagged `type` with plain fields.
+    if (envelope.type !== 'envelopeTypeTx') return null
+    return { operationCount: envelope.v1.tx.operations.length }
   } catch {
     return null
   }

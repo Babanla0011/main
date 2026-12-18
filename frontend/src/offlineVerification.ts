@@ -325,21 +325,22 @@ async function sha256Hex(buffer: ArrayBuffer): Promise<string> {
 }
 
 /**
- * runOfflineVerification — entry point for the verification portal (useVerification).
+ * runOfflineVerification — portal entry point for local-only verification.
  *
- * Adapts verifyOffline into the shape the hook expects: { ok, videoHash, message, code }.
- * On-chain revocation checks are reported as unavailable — they are NEVER labelled passed.
+ * Adapts verifyOffline into `{ ok, videoHash, message, code, chainChecked }`.
+ * `ok` means only that the local checks passed: on-chain and registry status
+ * were never queried (`chainChecked: false`), so it is never a confirmed result.
  */
 export async function runOfflineVerification(
   file: File,
-  options?: { signal?: AbortSignal },
-): Promise<{ ok: boolean; videoHash: string; message: string; code: string | null }> {
+  options?: { signal?: AbortSignal; extractor?: MetadataExtractor },
+): Promise<{ ok: boolean; videoHash: string; message: string; code: string | null; chainChecked: false }> {
   const result = await verifyOffline(file, options)
-  const ok = result.outcome === 'verified-local'
   return {
-    ok,
+    ok: result.outcome === 'verified-local',
     videoHash: result.fileHash,
     message: result.message,
     code: result.errorCode,
+    chainChecked: false,
   }
 }

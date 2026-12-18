@@ -124,7 +124,7 @@ reports key names only.
 | SECURITY_HEADERS_ENABLED | boolean | true |  | Enable or disable security headers (X-Content-Type-Options, etc.) | no | no |
 | TRUSTED_PROXIES | list of strings |  |  | Comma-separated list of trusted proxy CIDR ranges for IP address resolution | no | no |
 | UPLOAD_CHUNK_BYTES | string |  |  | Size of upload chunks in bytes (clamped between 4096 and 1048576) | no | no |
-| UPLOAD_SESSION_TTL_SECONDS | integer | 3600 | must be positive | Time-to-live for upload sessions in seconds | no | no |
+| UPLOAD_SESSION_TTL_SECONDS | integer | 3600 | must be non-negative (0 disables expiry) | Time-to-live for upload sessions in seconds | no | no |
 | VERIFIER_CACHE_MAX_SIZE | integer | 10000 | must be positive | Maximum number of entries in the verifier proof cache | no | no |
 | VERIFIER_CACHE_NEGATIVE_TTL_SECONDS | float | 300.0 | must be positive | Time-to-live for negative verifier cache entries (seconds) | no | no |
 | VERIFIER_CACHE_POSITIVE_TTL_SECONDS | float | 86400.0 | must be positive | Time-to-live for positive verifier cache entries (seconds) | no | no |
@@ -189,16 +189,17 @@ variables are required.
 ## Upload Session Cancellation
 
 Upload sessions created by `POST /api/stego/upload-session` can be cancelled with
-`POST /api/stego/upload-session/<session_id>/cancel`. Cancellation is accepted
-while the session is queued, receiving chunks, or committing; terminal sessions
-return `409 UPLOAD_NOT_CANCELLABLE`, and unknown sessions return `404`.
+`POST /api/stego/upload-session/<session_id>/cancel`. The endpoint uses the same
+session token / `X-Upload-Owner` authentication and rate limit as the other
+upload-session endpoints. Cancellation is accepted while the session is open,
+receiving chunks, or committing; a session that is already cancelled or finished
+returns `409 UPLOAD_NOT_CANCELLABLE` (or `404` once its files are gone).
 
-A queued admission ticket is released immediately. An active ticket moves to the
-`cancelling` state and is released when the in-flight chunk or commit request
-finishes. Cancellation removes the session's temporary directory only after all
-active writers stop, so a concurrent chunk never loses bytes mid-write. Further
-chunk, commit, or bounded-hash work on the cancelled session returns
-`409 UPLOAD_CANCELLED`.
+Admission tickets held by in-flight chunk or commit requests move to the
+`cancelling` state; each is released exactly once when its request returns.
+Cancellation removes the session's encrypted chunks only after all active
+writers stop, so a concurrent chunk never loses bytes mid-write. Further chunk
+or commit work on the cancelled session returns `409 UPLOAD_CANCELLED`.
 
 No additional environment variables are required; cancellation reuses the
 existing admission and upload settings.
@@ -329,10 +330,20 @@ python manage.py projection-reconcile --start-ledger 1000 --end-ledger 1100 --co
 python manage.py --json drift               # machine-readable JSON output
 ```
 
+`projection-reconcile` is read-only. It compares recognized lifecycle events
+in the inclusive ledger range with `proof_events` rows keyed by
+`(tx_hash, event_index)`, reporting absent projections separately from rows
+whose projected fields conflict with chain data. The range is limited to
+10,000 ledgers and the event limit defaults to 1,000 (maximum 10,000); an
+exceeded event limit returns an incomplete report rather than a clean result.
+Exit code `1` indicates a discrepancy or incomplete range. The command needs
+`DATABASE_URL` and `--contract-id`; the RPC endpoint can be selected with
+`--rpc-url`, `SOROBAN_RPC_URL`, or `STELLAR_RPC_URL`.
+
 `retention --dry-run` and `retention --run` evaluate both database proof events and disk-backed streaming upload sessions:
 - `--session-limit` bounds upload session directory scanning (default: 500).
-- Upload session preview reports `total_sessions_scanned`, `expired_sessions_count`, `active_worker_sessions_skipped`, `reclaimable_bytes`, `bounded_limit_reached`, and per-session previews.
-- Sessions actively in use by workers (`AdmissionController`) are strictly preserved and skipped.
+- The upload session preview is read-only and reports `expired`, `reclaimable_bytes`, `active_skipped`, and per-session `session_id`, `age_seconds`, `chunk_count`, `reclaimable_bytes` (never owners or tokens).
+- Sessions with an in-flight chunk or commit writer are skipped, whether the writer runs in this process or another one (writer marker files).
 
 Exit codes:
 
@@ -506,6 +517,29 @@ changes: it orphans every previously cached entry instead of silently reusing
 results derived under a different scheme. Keys are digests only — proof
 material is never stored in plaintext or logged.
 
+## Analytics Redaction Policy Comparison
+
+`analytics/redaction_policy_diff.py` compares two analytics redaction policy
+revisions against synthetic analytics records and reports newly removed
+(redacted or dropped), newly exposed, and marker-changed field paths without
+embedding raw sensitive values in output reports.
+
+```bash
+cd backend
+python -m analytics.redaction_policy_diff \
+  --before policy_v1.json \
+  --after policy_v2.json \
+  --format text \
+  --fail-on-exposed
+```
+
+- Pass `--records <path>` to supply a JSON array of synthetic records, or omit
+  it to use the built-in synthetic fixtures (`build_synthetic_analytics_records`).
+- Keep actual production analytics and real user identifiers out of committed
+  fixtures; use RFC 2606 (`.invalid`) domains and RFC 5737 test addresses.
+- `--fail-on-exposed` exits with code `2` whenever any field becomes newly
+  exposed in the candidate policy revision.
+
 ## Registration Reconciliation Checkpoint
 
 `registration_reconcile.py` persists a single checkpoint containing the last
@@ -529,6 +563,143 @@ deployment = DeploymentIdentity.from_config()
 store = CheckpointStore(deployment=deployment)
 checkpoint = store.record(1_250)
 ```
+
+## Encrypted Evidence Export Manifest
+
+`evidence_storage.export_evidence_manifest(authorized_tenants, ...)` produces a
+read-only, canonical JSON manifest of encrypted evidence blobs referenced by the
+authorized tenants:
+
+- **Included fields**: `manifest_version`, `read_only` (`true`), `generated_at`
+  (UTC ISO-8601), `authorized_tenants`, `entry_count`, deterministic `entries`
+  (`blob_digest`, `envelope_version`, `size_bytes`, and `authorized_references`
+  with `tenant_id` and `ref_count`), and a SHA-256 `manifest_digest` over the
+  canonical JSON payload.
+- **Excluded fields**: Unwrapped data encryption keys (DEKs), wrapped DEKs
+  (`encrypted_dek`), local storage paths (`storage_path`), and any sensitive
+  media metadata are never selected from the database or included in the
+  manifest.
+- **Fail-closed guarantees**: Empty or invalid `authorized_tenants`, malformed
+  digests, invalid envelope versions, naive timestamps, and conflicting blob
+  metadata raise `ValueError`. Unreferenced blobs (`ref_count <= 0`) and
+  unauthorized tenant references are excluded, and no database writes or key
+  unwrapping occur.
+
+## Offline Upload Integrity Report
+
+`streaming_upload.py` provides offline integrity inspection for failed upload
+sessions without exposing uploaded media bytes, filesystem paths, or private
+filenames:
+
+- `inspect_failed_upload_session(session_dir, ...)` scans only `chunk-<N>`
+  files in bounded chunks, computing SHA-256 digests and byte counts for each
+  chunk and for the assembled stream.
+- `build_upload_integrity_report(...)` constructs a report directly from
+  session metrics (for example, when admission control rejects a session before
+  any chunks are written).
+- `write_upload_integrity_report(report, destination)` persists the report as
+  canonical JSON.
+
+Each `UploadIntegrityReport` records `expected_bytes`, `observed_bytes`,
+`byte_count_status` (`matched`, `underflow`, `overflow`, `unknown`),
+`expected_digest`, `observed_digest`, `digest_status` (`matched`, `mismatch`,
+`unverified`, `unavailable`), `missing_chunk_indices`, and per-chunk numeric
+summaries. Path-like `session_id` values are rejected (recorded as `null`),
+and non-`chunk-<N>` files in the session directory are ignored.
+
+## Encryption Envelope Versions
+
+`evidence_storage.py` records an explicit `envelope_version` column on `blobs`
+(default `fernet-v1`, added in migration 13):
+
+- `classify_envelope_version()` distinguishes supported versions (`fernet-v1`),
+  known legacy envelopes (`None` for pre-versioning rows, `legacy-v0`,
+  `fernet-v0`), and unsupported formats (any unrecognized, empty, or non-string
+  identifier).
+- `record_blob()` validates and stores `envelope_version`, rejecting known
+  legacy or unsupported values on write.
+- `decrypt_blob_ciphertext()` dispatches strictly on the recorded
+  `envelope_version` and never guesses a decryption algorithm from malformed
+  ciphertext. Known legacy versions raise `LegacyEnvelopeVersionError`, while
+  unsupported formats fail closed with `UnsupportedEnvelopeVersionError`.
+  Pre-versioning rows with `envelope_version IS NULL` remain compatible with
+  Fernet.
+
+## Verified Indexer Checkpoint Manifest
+
+The Soroban event indexer (`chain_indexer.py`) binds each persisted checkpoint
+to a canonical, SHA-256-verified manifest (`IndexerCheckpointManifest`) that
+records:
+
+- `manifest_version` (`1`)
+- `indexer_id` (default `soroban_events`)
+- `network` (canonical Stellar network, e.g. `testnet`, `mainnet`, `futurenet`, `standalone`)
+- `contract_id` (registry contract ID)
+- `schema_version` (projection schema version, default `"1"`)
+- `cursor` (Soroban RPC paging cursor)
+- `observed_ledger` (non-negative observed ledger sequence)
+- `manifest_hash` (domain-separated SHA-256 digest of the canonical JSON payload)
+
+On resume, `poll_indexer_once()` verifies the manifest digest and checks
+compatibility against the active `network`, `contract_id`, `schema_version`,
+and `observed_ledger` monotonicity before fetching events or mutating
+`proof_events`. Any tampered manifest, target mismatch, or ledger regression
+fails closed with `CheckpointVerificationError` or `IncompatibleCheckpointError`
+without mutating the trusted projection.
+
+Optional environment variables:
+
+- `STELLAR_NETWORK` / `HARPOCRATES_NETWORK`: Explicit network name bound to the checkpoint (inferred from `SOROBAN_RPC_URL` if unset).
+- `INDEXER_SCHEMA_VERSION`: Projection schema version bound to the checkpoint (default `"1"`).
+- `INDEXER_CHECKPOINT_MANIFEST_PATH`: Optional file path for atomic on-disk checkpoint manifest persistence.
+
+## Proof Identifier Normalization
+
+`tx_verification.normalize_proof_id` and `chain_indexer` validate and normalize
+on-chain proof identifiers before inserting them into read views:
+
+- **Exact Decimal IDs**: Non-negative integers and digit strings (including large 64-bit, 128-bit, and 256-bit values exceeding standard IEEE-754 precision) are preserved as exact decimal strings across JSON and database boundaries without floating-point precision loss.
+- **Hexadecimal Identifiers**: Standard 32-byte hex strings (with or without `0x`/`0X` prefix) and raw 32-byte values are normalized to 64 lowercase hexadecimal characters.
+- **Fail-Closed Unsafe Coercion Rejection**: Floating-point numbers, fractional notation (e.g. `123.45`, `1.0`), exponent/scientific notation (e.g. `1e10`, `1.5e3`), booleans (`True`/`False`), negative values, and malformed strings are strictly rejected with `ValueError`. In the chain indexer event loop, events with malformed or coerced proof IDs are rejected fail-closed and tracked under the skipped/unknown topic metrics without corrupting the read view.
+
+## Storage Quota Exhaustion vs. Evidence Corruption
+
+`storage.py`, `evidence_storage.py`, and `errors.py` separate operational disk
+capacity limits from cryptographic or digest corruption using stable machine
+reason codes:
+
+- `STORAGE_QUOTA_EXHAUSTED` (`retryable: true`, `quarantined: false`): Returned
+  when `ENOSPC`, `EDQUOT`, Windows disk-full errors, `HARPOCRATES_STORAGE_QUOTA_BYTES`,
+  or `HARPOCRATES_STORAGE_MIN_FREE_BYTES` prevent writing or staging bytes.
+  Existing valid evidence is **never** quarantined or overwritten on capacity
+  exhaustion and succeeds once free space is restored.
+- `EVIDENCE_CORRUPTED` (`retryable: false`, `quarantined: true`): Returned only
+  when Fernet AEAD authentication (`InvalidToken`) or canonical SHA-256 digest
+  verification fails.
+- `STORAGE_IO_UNAVAILABLE` (`retryable: true`, `quarantined: false`): Returned
+  for transient non-quota filesystem I/O errors without quarantining valid blobs.
+
+## Resumable Evidence Integrity Verification
+
+`evidence_storage.py` provides bounded, resumable integrity verification across
+stored encrypted evidence blobs (`verify_evidence_batch()` and
+`verify_evidence_resumable()`):
+
+- Blobs are scanned in deterministic `content_hash` order in bounded batches
+  (`DEFAULT_VERIFY_BATCH_SIZE=50`, clamped to `MAX_VERIFY_BATCH_SIZE=500`).
+- Each blob's metadata (`content_hash`, `size_bytes`, `storage_path`) and
+  Fernet ciphertext are verified. Unverifiable legacy blobs (e.g. missing or
+  `legacy:`-prefixed DEK, unreadable legacy master key, non-SHA-256 legacy
+  hash, or missing `size_bytes`) are counted separately under
+  `unverifiable_legacy` rather than conflated with ciphertext/metadata
+  corruption (`failed`).
+- Resumable progress is written atomically to
+  `storage.get_integrity_progress_path()` under `HARPOCRATES_STORAGE_DIR`
+  (default `/tmp/harpocrates_jobs/evidence_integrity_progress.json`).
+- Persisted progress records only nonsecret metadata (`schema_version`,
+  `run_id`, `status`, `cursor`, `batch_size`, `batches_completed`, `totals`,
+  `failure_reasons`, `legacy_reasons`, `updated_at`) — never plaintext,
+  ciphertext, DEKs, master keys, or filesystem paths.
 
 ## Encrypted Blob Collection
 
@@ -555,6 +726,20 @@ python -m unittest test_app.py test_stego.py test_registration_reconcile.py test
 The service uses temporary files while processing and does not persist uploaded
 source videos.
 
+## Evidence Retention Previews
+
+`evidence_storage.preview_tenant_retention(tenant_id, *, now=None, ttl_seconds=None)` returns a read-only retention preview scoped strictly to the authenticated `tenant_id`:
+
+- Reports aggregate counts (`blob_count`, `total_ref_count`, `total_size_bytes`, `eligible_for_deletion_count`, `retained_count`, `shared_blob_count`), age summaries (`oldest_age_seconds`, `newest_age_seconds`, `average_age_seconds`), and per-blob deletion eligibility (`deletion_eligible`, `deletion_ineligible_reason`).
+- Blobs still referenced by another tenant are marked ineligible (`shared_with_other_tenants`), and blobs younger than `ttl_seconds` (when provided) are marked ineligible (`within_retention_window`).
+- Privacy: other tenants' content hashes, tenant identifiers, encrypted DEKs, and all filesystem `storage_path` values are never queried or returned.
+
+## Evidence Storage Consistency Report
+
+`evidence_storage.generate_consistency_report(storage_dir=None, *, now=None)` returns a read-only consistency report comparing `blobs` metadata, active `tenant_blob_refs` (`ref_count > 0`), and physical files under `storage_dir` (defaulting to `HARPOCRATES_STORAGE_DIR` / `storage.default_storage_dir` without creating or mutating directories):
+
+- Reports `consistent` (`bool`), aggregate `summary` counts, and itemized discrepancies: `missing_files`, `orphaned_blobs`, `orphaned_tenant_refs`, `orphaned_files`, and `size_mismatches`.
+- Strictly read-only: never modifies database rows, never deletes physical files, and never queries or returns `encrypted_dek`.
 
 ## Registration Idempotency
 
@@ -570,10 +755,3 @@ source videos.
 - Reports aggregate counts (`blob_count`, `total_ref_count`, `total_size_bytes`, `eligible_for_deletion_count`, `retained_count`, `shared_blob_count`), age summaries (`oldest_age_seconds`, `newest_age_seconds`, `average_age_seconds`), and per-blob deletion eligibility (`deletion_eligible`, `deletion_ineligible_reason`).
 - Blobs still referenced by another tenant are marked ineligible (`shared_with_other_tenants`), and blobs younger than `ttl_seconds` (when provided) are marked ineligible (`within_retention_window`).
 - Privacy: other tenants' content hashes, tenant identifiers, encrypted DEKs, and all filesystem `storage_path` values are never queried or returned.
-
-## Evidence Storage Consistency Report
-
-`evidence_storage.generate_consistency_report(storage_dir=None, *, now=None)` returns a read-only consistency report comparing `blobs` metadata, active `tenant_blob_refs` (`ref_count > 0`), and physical files under `storage_dir` (defaulting to `HARPOCRATES_STORAGE_DIR` / `storage.default_storage_dir` without creating or mutating directories):
-
-- Reports `consistent` (`bool`), aggregate `summary` counts, and itemized discrepancies: `missing_files`, `orphaned_blobs`, `orphaned_tenant_refs`, `orphaned_files`, and `size_mismatches`.
-- Strictly read-only: never modifies database rows, never deletes physical files, and never queries or returns `encrypted_dek`.

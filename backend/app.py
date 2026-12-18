@@ -3,7 +3,6 @@ from __future__ import annotations
 import base64
 import functools
 import ipaddress
-import db
 import hashlib
 import json
 import logging
@@ -147,7 +146,6 @@ from metadata_errors import (
 )
 from schema import discover_schemas, resolve_schema, validate_selective_disclosure_input
 from verification_receipt import build_verification_receipt
-import stego
 from stego import StegoLimitExceededError, canonical_metadata_hash, embed_metadata, extract_metadata, sha256_file
 from capture_attestation import (
     build_assurance_schema,
@@ -158,6 +156,7 @@ from capture_attestation import (
 from c2pa import (
     C2paParseError,
     C2paTrustStatus,
+    compute_privacy_flags,
     build_assertion_compatibility_report,
     corroborate_binding,
     export_c2pa_manifest,
@@ -165,7 +164,6 @@ from c2pa import (
 )
 from logging_utils import log_structured, redact_sensitive
 from errors import (
-    GONE,
     INTERNAL_ERROR,
     NOT_FOUND,
     PAYLOAD_TOO_LARGE,
@@ -188,7 +186,13 @@ from tracing import (
 )
 from readiness import ReadinessManager
 from verifier_cache import VerifierCache
-from admission import AdmissionController, require_capacity, _get_client_identity
+from admission import (
+    AdmissionController,
+    AdmissionRejectedError,
+    _get_client_identity,
+    admit_verified_work,
+    require_capacity,
+)
 from webhook import WebhookWorker, queue_webhook_deliveries
 from quarantine import QuarantineError, isolate_upload, sniff_media_type_stream, sniff_media_type_path
 try:
@@ -201,16 +205,11 @@ from streaming_upload import (
     ResumableUploadSessionStore,
     SessionNotFoundError,
     StreamingFileStorage,
-    UploadCancelledError,
-    UploadSessionRegistry,
+    UploadSessionError,
     UploadState,
     create_streaming_file_storage,
-    get_session_dir,
     hash_paths_concat,
-    init_session_dir,
-    is_session_expired,
     resolve_temp_dir,
-    touch_session,
 )
 from werkzeug.datastructures import ImmutableMultiDict
 
@@ -490,14 +489,13 @@ def create_app() -> Flask:
         timeout_seconds=config.admission_timeout_seconds,
         max_temp_storage_per_identity=config.upload_temp_budget_bytes,
     )
-    upload_session_registry = UploadSessionRegistry()
 
     upload_session_store = ResumableUploadSessionStore(
         base_dir=resolve_temp_dir(getattr(config, "upload_temp_dir", None)) or tempfile.gettempdir(),
         default_chunk_size=getattr(config, "upload_chunk_bytes", None),
         default_max_size=getattr(config, "upload_max_bytes", None) if getattr(config, "upload_max_bytes", None) is not None else config.max_video_bytes,
+        session_ttl_seconds=config.upload_session_ttl_seconds,
     )
-    upload_session_registry = UploadSessionRegistry()
 
     @app.before_request
     def start_request_context():
@@ -818,7 +816,7 @@ def create_app() -> Flask:
         app.logger.error("Unhandled runtime error: %s", error, exc_info=True)
         return error_response(
             code=INTERNAL_ERROR,
-            message=safe_runtime_message(error),
+            message="internal server error",
             status=500,
         )
 
@@ -979,6 +977,7 @@ def create_app() -> Flask:
             return jsonify({"error": "video and metadata are required"}), 400
         if not _enforce_video_size(video):
             return jsonify({"error": "video payload exceeds size limit"}), 413
+        validate_video_upload(video)
         if len(metadata_raw.encode("utf-8")) > config.max_metadata_bytes:
             return metadata_error_response(
                 MetadataError(METADATA_OVERSIZED, "metadata is too large")
@@ -1008,10 +1007,6 @@ def create_app() -> Flask:
             except ValueError as exc:
                 return metadata_error_response(classify_validation_error(exc))
 
-            # Metadata is validated first so a bad envelope is reported even
-            # when the upload itself is unusable.
-            validate_video_upload(video)
-
             normalized_name = normalize_filename(video.filename)
             try:
                 quarantine_context = isolate_upload(
@@ -1020,10 +1015,6 @@ def create_app() -> Flask:
                     content_type=video.content_type,
                 )
                 with quarantine_context as quarantined_path, EncryptedWorkspace() as workspace:
-                    # Check the media toolchain before decoding so a missing
-                    # binary reports itself instead of an opaque probe error.
-                    stego._require("ffmpeg")
-                    stego._require("ffprobe")
                     source_url = workspace.get_url("source.video")
                     output_url = workspace.get_url("embedded.mp4")
                     with quarantined_path.open("rb") as quarantined:
@@ -1087,45 +1078,125 @@ def create_app() -> Flask:
     @app.post("/api/stego/upload-session")
     @limiter.limit(config.ratelimit_upload_session)
     def create_upload_session():
-        session_id = str(uuid.uuid4())
-        session_dir = Path(tempfile.gettempdir()) / f"harpocrates-session-{session_id}"
-        session_dir.mkdir(parents=True, exist_ok=True)
-        session = upload_session_registry.create(session_id, session_dir)
-        ticket = admission_controller.create_ticket(session_id)
-        session.attach_queued_admission(ticket.id if ticket is not None else None)
-        return jsonify({"sessionId": session_id})
+        payload = request.get_json(silent=True) or {}
+        if not isinstance(payload, dict):
+            return error_response(
+                code=VALIDATION_ERROR,
+                message="upload session payload must be a JSON object",
+                status=400,
+            )
+        owner = payload.get("owner") or request.headers.get("X-Upload-Owner")
+        owner_tier = payload.get("ownerTier") or request.headers.get("X-Upload-Owner-Tier")
+        expected_sha256 = payload.get("expectedSha256") or request.headers.get("X-Expected-Sha256")
+        expected_size = payload.get("expectedSize")
+        try:
+            session, session_token = upload_session_store.create_session(
+                owner=owner,
+                owner_tier=owner_tier,
+                expected_sha256=expected_sha256,
+                expected_size=expected_size,
+            )
+        except RequestEntityTooLarge:
+            return error_response(
+                code=PAYLOAD_TOO_LARGE,
+                message="upload exceeds size limit",
+                status=413,
+            )
+        except UploadSessionError as exc:
+            return error_response(code=exc.code, message=str(exc), status=exc.status_code)
+
+        body = {
+            "sessionId": session.session_id,
+            "encrypted": True,
+        }
+        if session.owner is not None:
+            body["owner"] = session.owner
+        if session.owner_tier is not None:
+            body["ownerTier"] = session.owner_tier
+        if session_token is not None:
+            body["sessionToken"] = session_token
+        if session.expected_sha256 is not None:
+            body["expectedSha256"] = session.expected_sha256
+        if session.expected_size is not None:
+            body["expectedSize"] = session.expected_size
+        return jsonify(body)
+
+    @app.get("/api/stego/upload-session/<session_id>")
+    @limiter.limit(config.ratelimit_upload_session)
+    def get_upload_session(session_id: str):
+        session_token, owner = _extract_upload_session_auth()
+        try:
+            progress = upload_session_store.get_progress(
+                session_id,
+                session_token=session_token,
+                owner=owner,
+            )
+        except UploadSessionError as exc:
+            return error_response(code=exc.code, message=str(exc), status=exc.status_code)
+        return jsonify(progress)
 
     @app.put("/api/stego/upload-session/<session_id>/chunk/<int:chunk_index>")
     @limiter.limit(config.ratelimit_upload_chunk)
     @require_capacity(admission_controller)
     def upload_chunk(session_id: str, chunk_index: int):
-        session = upload_session_registry.get(session_id)
-        if session is None:
-            return jsonify({"error": "session not found"}), 404
-        session_dir = session.session_dir
-        if not session_dir.exists():
-            return jsonify({"error": "session not found"}), 404
-
         chunk = request.files.get("chunk")
         if chunk is None:
             return jsonify({"error": "chunk is required"}), 400
         if chunk_index < 0:
             return jsonify({"error": "chunk_index must be non-negative"}), 400
 
-        admission_ticket = getattr(g, "admission_ticket", None)
-        if admission_ticket is not None:
-            session.attach_admission(admission_ticket.id)
-
-        g.upload_config = config
-        streaming_chunk = create_streaming_file_storage(chunk, cancellation=session)
-        chunk_path = session_dir / f"chunk-{chunk_index}"
+        session_token, owner = _extract_upload_session_auth()
+        chunk_sha256 = (request.headers.get("X-Chunk-Sha256") or "").strip() or None
+        # Declared size (X-Declared-Size) binds to the session's expected size on
+        # first use; a later chunk declaring a different size is rejected.
+        declared_size_header = request.headers.get("X-Declared-Size")
+        if declared_size_header is not None:
+            try:
+                declared_size = int(declared_size_header)
+            except ValueError:
+                return jsonify({"error": "X-Declared-Size must be an integer"}), 400
+            if declared_size < 0:
+                return jsonify({"error": "X-Declared-Size must be non-negative"}), 400
+            try:
+                bound = upload_session_store.bind_declared_size(
+                    session_id, declared_size, session_token=session_token, owner=owner
+                )
+            except SessionNotFoundError:
+                return jsonify({"error": "session not found"}), 404
+            except UploadSessionError as exc:
+                return error_response(code=exc.code, message=str(exc), status=exc.status_code)
+            if bound != declared_size:
+                return jsonify({
+                    "error": "declared size mismatch",
+                    "expected": bound,
+                    "received": declared_size,
+                }), 400
         try:
-            with session.writer():
-                streaming_chunk.save(str(chunk_path))
-        except UploadCancelledError as exc:
-            return jsonify({"error": str(exc), "code": exc.code}), exc.status_code
+            progress, total_bytes = upload_session_store.write_chunk(
+                session_id,
+                chunk_index,
+                chunk.stream,
+                session_token=session_token,
+                owner=owner,
+                chunk_sha256=chunk_sha256,
+                admission_ticket_id=getattr(getattr(g, "admission_ticket", None), "id", None),
+            )
         except RequestEntityTooLarge:
             return jsonify({"error": "chunk exceeds size limit"}), 413
+        except SessionNotFoundError:
+            return jsonify({"error": "session not found"}), 404
+        except UploadSessionError as exc:
+            return error_response(code=exc.code, message=str(exc), status=exc.status_code)
+
+
+        declared = upload_session_store.declared_size(session_id)
+        if declared is not None and total_bytes > declared:
+            return jsonify({
+                "error": "total uploaded bytes exceeds declared size",
+                "declared": declared,
+                "uploaded": total_bytes,
+            }), 400
+
         return jsonify({
             "ok": True,
             "chunkIndex": progress.index,
@@ -1138,40 +1209,47 @@ def create_app() -> Flask:
     @app.post("/api/stego/upload-session/<session_id>/cancel")
     @limiter.limit(config.ratelimit_upload_session)
     def cancel_upload_session(session_id: str):
-        cancelled = upload_session_registry.cancel(session_id, admission_controller)
-        if cancelled is None:
-            return jsonify({"error": "session not found"}), 404
-        if not cancelled:
-            return jsonify({
-                "error": "session cannot be cancelled",
-                "code": "UPLOAD_NOT_CANCELLABLE",
-            }), 409
-        return jsonify({"ok": True, "state": UploadState.CANCELLED.value})
+        session_token, owner = _extract_upload_session_auth()
+        try:
+            upload_session_store.cancel_session(
+                session_id,
+                session_token=session_token,
+                owner=owner,
+                admission_controller=admission_controller,
+            )
+        except UploadSessionError as exc:
+            return error_response(code=exc.code, message=str(exc), status=exc.status_code)
+        return jsonify({"ok": True, "sessionId": session_id, "state": UploadState.CANCELLED.value})
 
     @app.post("/api/stego/upload-session/<session_id>/commit")
     @limiter.limit(config.ratelimit_upload_session)
     def commit_upload_session(session_id: str):
-        session = upload_session_registry.get(session_id)
-        if session is None:
-            return jsonify({"error": "session not found"}), 404
-        session_dir = session.session_dir
-        if not session_dir.exists():
-            return jsonify({"error": "session not found"}), 404
-        if is_session_expired(session_dir, ttl_seconds=config.upload_session_ttl_seconds):
-            return error_response(
-                code=GONE,
-                message="upload session has expired",
-                status=410,
-            )
+        session_token, owner = _extract_upload_session_auth()
+        expected_sha256 = (
+            request.form.get("expectedSha256")
+            or request.headers.get("X-Expected-Sha256")
+            or None
+        )
 
-        admission_ticket = getattr(g, "admission_ticket", None)
-        if admission_ticket is not None:
-            session.attach_admission(admission_ticket.id)
-        session.mark_committing()
+        # Authenticate session before parsing metadata or admitting processing work.
         try:
-            session.check_cancelled()
-        except UploadCancelledError as exc:
-            return jsonify({"error": str(exc), "code": exc.code}), exc.status_code
+            session = upload_session_store.authenticate_session(
+                session_id,
+                session_token=session_token,
+                owner=owner,
+            )
+        except SessionNotFoundError:
+            return jsonify({"error": "session not found"}), 404
+        except UploadSessionError as exc:
+            return error_response(code=exc.code, message=str(exc), status=exc.status_code)
+
+        # Validate declared size consistency at commit time.
+        if session.expected_size is not None and session.total_bytes != session.expected_size:
+            return jsonify({
+                "error": "total uploaded bytes does not match declared size",
+                "declared": session.expected_size,
+                "uploaded": session.total_bytes,
+            }), 400
 
         metadata_raw = request.form.get("metadata")
         if metadata_raw is None:
@@ -1190,39 +1268,26 @@ def create_app() -> Flask:
         except ValueError as exc:
             return metadata_error_response(classify_validation_error(exc))
 
-        combined_path = session_dir / "combined.video"
-        chunk_files = sorted(
-            [f for f in session_dir.iterdir() if f.name.startswith("chunk-")],
-            key=lambda f: int(f.name.split("-")[1]),
-        )
-        if not chunk_files:
-            return jsonify({"error": "session has no chunks"}), 400
-
-        # Bounded-chunk concat + SHA-256 so commit never buffers whole chunks.
-        try:
-            with session.writer():
-                source_hash, _written = hash_paths_concat(
-                    chunk_files,
+        with tempfile.TemporaryDirectory(prefix="harpocrates-") as tmp_dir:
+            combined_path = Path(tmp_dir) / "combined.video"
+            # Decrypt, assemble, and verify the final content hash BEFORE
+            # acquiring an admission slot for processing work.
+            try:
+                session, source_hash, _written = upload_session_store.assemble_and_verify(
+                    session_id,
                     combined_path,
-                    chunk_size=getattr(config, "upload_chunk_bytes", None),
-                    max_size=getattr(config, "upload_max_bytes", config.max_video_bytes),
-                    cancellation=session,
+                    session_token=session_token,
+                    owner=owner,
+                    expected_sha256=expected_sha256,
                 )
-        except UploadCancelledError as exc:
-            return jsonify({"error": str(exc), "code": exc.code}), exc.status_code
-
-        # Sniff assembled file before handing it to ffmpeg.
-        try:
-            with session.writer():
-                source_hash, _written = hash_paths_concat(
-                    chunk_files,
-                    combined_path,
-                    chunk_size=getattr(config, "upload_chunk_bytes", None),
-                    max_size=getattr(config, "upload_max_bytes", config.max_video_bytes),
-                    cancellation=session,
+            except RequestEntityTooLarge:
+                return error_response(
+                    code=PAYLOAD_TOO_LARGE,
+                    message="upload exceeds size limit",
+                    status=413,
                 )
-        except UploadCancelledError as exc:
-            return jsonify({"error": str(exc), "code": exc.code}), exc.status_code
+            except UploadSessionError as exc:
+                return error_response(code=exc.code, message=str(exc), status=exc.status_code)
 
             # Sniff assembled file before handing it to ffmpeg.
             try:
@@ -1247,12 +1312,18 @@ def create_app() -> Flask:
                     admission_controller,
                     admission_identity,
                     endpoint=endpoint,
-                ):
+                ) as admission_ticket, upload_session_store.cancellation_handle(
+                    session_id
+                ).writer(admission_ticket.id) as cancellation:
                     output_path = Path(tmp_dir) / "embedded.mp4"
                     embed_metadata(combined_path, output_path, metadata)
                     output_bytes = output_path.read_bytes()
                     embedded_hash = sha256_file(output_path)
                     metadata_hash = canonical_metadata_hash(metadata)
+                    # A cancel that landed mid-embed discards the result.
+                    cancellation.check_cancelled()
+            except UploadSessionError as exc:
+                return error_response(code=exc.code, message=str(exc), status=exc.status_code)
             except AdmissionRejectedError as exc:
                 response = jsonify({
                     "error": "service overloaded",
@@ -1292,11 +1363,7 @@ def create_app() -> Flask:
                 json.dumps(metadata, separators=(",", ":"), sort_keys=True).encode("utf-8")
             ).decode("ascii")
 
-        if session.queued_admission_ticket_id:
-            admission_controller.release_ticket(session.queued_admission_ticket_id)
-        session.complete()
-        upload_session_registry.remove(session_id)
-        shutil.rmtree(session_dir, ignore_errors=True)
+        upload_session_store.cleanup_session(session_id)
 
         return response
 
@@ -1460,7 +1527,11 @@ def create_app() -> Flask:
         try:
             parsed_limit = clamp_lineage_limit(limit)
         except (TypeError, ValueError):
-            return jsonify({"error": "limit must be a positive integer"}), 400
+            return error_response(
+                code=VALIDATION_ERROR,
+                message="limit must be a positive integer",
+                status=400,
+            )
 
         try:
             validated_actor_address = validate_source_address(actor_address)
@@ -1667,8 +1738,7 @@ def create_app() -> Flask:
         try:
             normalized_tx_hash = normalize_tx_hash(tx_hash)
             normalized_tx_status = normalize_tx_status(tx_status)
-            if normalized_tx_hash and normalized_tx_status is None:
-                # A tx hash without a status is still awaiting confirmation.
+            if normalized_tx_hash:
                 normalized_tx_status = "pending"
         except ValueError as exc:
             return jsonify({"error": str(exc)}), 400
@@ -2173,7 +2243,7 @@ def create_app() -> Flask:
                 status=500,
             )
 
-        return jsonify({"job_id": job_id, "status": "pending"}), 202
+        return jsonify({"ok": True, "proof": proof})
 
     @app.get("/api/jobs/<int:job_id>")
     def get_job_status(job_id: int):
@@ -2716,6 +2786,7 @@ def create_app() -> Flask:
             "hashes_verified": bool(corroboration is not None and corroboration.ok),
             "hashes_compared": list(corroboration.compared_fields) if corroboration else [],
             "unknown_assertions": unknown,
+            "privacy_flags": compute_privacy_flags(parsed).to_dict(),
             "compatibility_report": parsed.compatibility_report.to_dict(),
             "note": (
                 "C2PA trust status is independent of Harpocrates on-chain and ZK "
@@ -2933,7 +3004,7 @@ def validate_video_upload(video) -> None:
 
     content_type = (video.content_type or "").lower()
     if content_type and not content_type.startswith("video/") and content_type != "application/octet-stream":
-        raise QuarantineError("video upload must use a video content type")
+        raise QuarantineError("video upload must use a video/* or application/octet-stream content type")
 
     # Stream-level magic-byte sniff: detects mismatches between declared type
     # and actual file contents before the file is persisted anywhere.
@@ -3002,28 +3073,6 @@ def redact_metadata(value: object) -> dict | None:
     if not isinstance(value, dict):
         return None
     return redact_sensitive(value)
-
-
-_SENSITIVE_MESSAGE_RE = re.compile(
-    r"secret|credential|password|passwd|token|api[_-]?key|private|bearer|authorization",
-    re.IGNORECASE,
-)
-
-
-def safe_runtime_message(error: BaseException) -> str:
-    """Return a client-safe message for an unexpected runtime failure.
-
-    Application-authored operational messages (``"database write failed"``,
-    ``"ffmpeg is required ..."``) are useful to operators, but arbitrary
-    exception text may carry credentials or paths, so anything that looks
-    sensitive (or is suspiciously long) collapses to a generic message.
-    """
-    text = str(error).strip() if error is not None else ""
-    if not text or len(text) > 200:
-        return "internal server error"
-    if _SENSITIVE_MESSAGE_RE.search(text):
-        return "internal server error"
-    return text
 
 
 def video_tooling_ready() -> bool:

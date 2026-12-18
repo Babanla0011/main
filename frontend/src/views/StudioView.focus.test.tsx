@@ -16,6 +16,7 @@ import { describe, it, expect, vi, beforeEach } from 'vitest'
 import { render, screen } from '@testing-library/react'
 import { StudioView } from './StudioView'
 import type { UseEvidenceReturn } from '../hooks/useEvidence'
+import { buildProofPreparationPreview } from '../proofPreparationPreview'
 import type { UseVerificationReturn } from '../hooks/useVerification'
 import type { ProofPackage } from '../types'
 
@@ -79,6 +80,10 @@ function makeEvidence(overrides: Partial<UseEvidenceReturn>): UseEvidenceReturn 
     registerProof: vi.fn(),
     cancelEvidence: vi.fn(),
     cancelProving: vi.fn(),
+    interruptedSession: { category: 'none', fileName: null, interruptedAt: null },
+    resumeEvidence: vi.fn(),
+    discardEvidence: vi.fn(),
+    proofPreparation: buildProofPreparationPreview({ proof: null, tier: 'silent' }),
     ...overrides,
   }
 }
@@ -157,7 +162,7 @@ describe('StudioView – stage focus restoration', () => {
 
     rerender(studio(makeEvidence({ stage: 'ready', isCancellable: false, proof })))
 
-    expect(screen.getByRole('button', { name: /register proof/i })).toHaveFocus()
+    expect(screen.getByRole('button', { name: /review before registering/i })).toHaveFocus()
   })
 
   it('falls back to the status heading when the next action is disabled', () => {
@@ -177,7 +182,7 @@ describe('StudioView – stage focus restoration', () => {
       ),
     )
 
-    expect(screen.getByRole('button', { name: /register proof/i })).toBeDisabled()
+    expect(screen.getByRole('button', { name: /review before registering/i })).toBeDisabled()
     expect(screen.getByRole('heading', { name: 'Evidence package ready' })).toHaveFocus()
   })
 })

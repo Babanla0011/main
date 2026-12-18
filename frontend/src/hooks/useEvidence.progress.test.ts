@@ -1,4 +1,5 @@
 // @vitest-environment jsdom
+import { describe, expect, it, vi } from 'vitest';
 import { renderHook, act } from '@testing-library/react';
 import { useEvidence } from './useEvidence';
 import type { HashProgress } from '../utils';
@@ -9,7 +10,8 @@ vi.mock('../workers/fileHashWorkerClient', () => ({
     const p2 = { processedBytes: 75, totalBytes: 100, percentage: 50 }; // same percent
     onProgress(p1);
     onProgress(p2);
-    return 'dummyhash';
+    // Stay pending so later flow stages cannot overwrite the progress message.
+    return new Promise<string>(() => {});
   }),
 }));
 
@@ -36,10 +38,12 @@ describe('useEvidence progress announcement deduplication', () => {
     const { result } = renderHook(() => useEvidence());
     const file = new File(['data'], 'video.mp4', { type: 'video/mp4' });
     await act(async () => {
-      await result.current.handleEvidence(file);
+      void result.current.handleEvidence(file);
+      await Promise.resolve();
     });
+    // The second update has the same percentage, so the first announcement stays.
     expect(result.current.message).toContain('50%');
-    // Ensure message not overwritten by duplicate percentage (still contains 50%)
-    expect(result.current.message).toContain('50%');
+    expect(result.current.message).toContain('(50 / 100 bytes)');
+    expect(result.current.hashProgress?.processedBytes).toBe(75);
   });
 });

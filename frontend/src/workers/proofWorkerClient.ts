@@ -8,6 +8,7 @@ import type {
 } from './proofWorker.types'
 import { assessWorkerSupport } from './multiBrowserWorkerSupport'
 
+const PROOF_TIMEOUT_MS = 60_000
 const HEX64 = /^[0-9a-fA-F]{64}$/
 const MAX_SECRET_BYTES = 256
 
@@ -42,6 +43,33 @@ export class ProofWorkerError extends Error {
     this.name = 'ProofWorkerError'
     this.code = code
   }
+}
+
+type FallbackLimits = { timeoutMs: number; maxSecretBytes: number }
+
+const DEFAULT_FALLBACK_LIMITS: FallbackLimits = {
+  timeoutMs: PROOF_TIMEOUT_MS,
+  maxSecretBytes: MAX_SECRET_BYTES,
+}
+
+type FallbackProver = (input: GenerateSilentWitnessInput) => Promise<SilentWitnessProof>
+
+type FallbackPendingJob = { requestId: string; reject: (err: ProofWorkerError) => void }
+
+export type ProofWorkerClientOptions = {
+  runtime?: 'auto' | 'worker' | 'main'
+  enableFallback?: boolean
+  timeoutMs?: number
+  maxSecretBytes?: number
+  prover?: FallbackProver
+  workerFactory?: () => Worker | null
+}
+
+/** Fixed-code error for the fallback path; never echoes prover messages. */
+function toFallbackError(err: unknown): ProofWorkerError {
+  return err instanceof ProofWorkerError
+    ? err
+    : new ProofWorkerError('PROOF_GENERATION_FAILED', 'Proof generation failed.')
 }
 
 type PendingJob = {
@@ -79,6 +107,9 @@ export class ProofWorkerClient {
   private readonly workerFactory: () => Worker | null
   private runtimeMode: RuntimeMode | 'unavailable'
   private reason: FallbackReason | null = null
+  /** Monotonic generation so messages from a terminated worker are ignored. */
+  private generation = 0
+  private destroyed = false
 
   constructor(options: ProofWorkerClientOptions = {}) {
     const runtime = options.runtime ?? 'auto'
@@ -117,8 +148,14 @@ export class ProofWorkerClient {
     this.runtimeMode = 'unavailable'
   }
 
-  private spawn(): Worker {
-    const worker = new Worker(new URL('./proofWorker.ts', import.meta.url), { type: 'module' })
+  private spawnWorker(): Worker | null {
+    let worker: Worker | null
+    try {
+      worker = this.workerFactory()
+    } catch {
+      return null
+    }
+    if (!worker) return null
     const generation = this.generation
     worker.onmessage = (event: MessageEvent<WorkerResponse>) => {
       if (generation !== this.generation) return
@@ -172,12 +209,12 @@ export class ProofWorkerClient {
   private respawnWorker() {
     this.generation += 1
     try {
-      this.worker.terminate()
+      this.worker?.terminate()
     } catch {
       // ignore
     }
     if (!this.destroyed) {
-      this.worker = this.spawn()
+      this.worker = this.spawnWorker()
     }
   }
 
@@ -379,7 +416,7 @@ export class ProofWorkerClient {
 
     try {
       const msg: WorkerRequest = { type: 'CANCEL', requestId }
-      this.worker.postMessage(msg)
+      this.worker?.postMessage(msg)
     } catch {
       // Worker may already be dead; terminate path below still settles.
     }
@@ -397,7 +434,7 @@ export class ProofWorkerClient {
     this.rejectAll('CANCELLED', 'Proof generation was cancelled.')
     this.generation += 1
     try {
-      this.worker.terminate()
+      this.worker?.terminate()
     } catch {
       // ignore
     }

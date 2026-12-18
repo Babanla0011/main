@@ -31,12 +31,16 @@ except ImportError:
 
 
 EXPORT_FORMAT_VERSION = "1.0.0"
+DELETION_PREVIEW_SCHEMA_VERSION = "1.0.0"
+EXPORT_RECEIPT_VERSION = "receipt-v1"
+EXPORT_POLICY_REVISION_PREFIX = "pol-v1:"
+
+_SAFE_LABEL_RE = re.compile(r"[^A-Za-z0-9._-]")
 TENANT_EXPORT_MANIFEST_VERSION = "1.0.0"
 MANIFEST_DIGEST_PREFIX = "mft-v1:"
 MANIFEST_DOMAIN_SEPARATOR = "harpocrates-tenant-export-manifest-v1:"
 REDACTION_POLICY_DIGEST_PREFIX = "rpol-v1:"
 REDACTION_POLICY_DOMAIN_SEPARATOR = "harpocrates-redaction-policy-v1:"
-EXPORT_POLICY_REVISION_PREFIX = "epr-v1:"
 
 # Default upper bound on a single export's date range (90 days in seconds).
 # Requests exceeding this are rejected before any storage access.
@@ -83,11 +87,7 @@ CONSENT_STATE_NEVER_COLLECTED = "never_collected"
 CONSENT_STATE_WITHDRAWN = "withdrawn"
 CONSENT_STATE_GRANTED = "granted"
 
-_SAFE_LABEL_RE = re.compile(r"[^A-Za-z0-9._-]")
 _SAFE_CLASS_RE = re.compile(r"[^a-z0-9_.-]")
-
-# Version stamped on deletion preview payloads so consumers can detect format changes.
-DELETION_PREVIEW_SCHEMA_VERSION = "analytics-deletion-preview-v1"
 
 
 class TenantAuthorizationError(PermissionError):
@@ -241,15 +241,19 @@ class ExportArtifact:
     rollout_phase: str = "shadow"
     redaction_version: str = "harpocrates-redaction-v1"
     encryption_at_rest: bool = False
+    # Server-selected, filesystem-safe name. Never derived from user input.
+    server_file_name: str = ""
+    # Caller-requested display label. Only populated for authorized output.
+    display_label: Optional[str] = None
     # Consent policy revision in effect when the underlying data was collected.
     # Entries collected under no recorded policy are reported as never_collected
     # rather than being conflated with withdrawn consent.
     consent_policy_revision: Optional[str] = None
     consent_state: str = CONSENT_STATE_NEVER_COLLECTED
-    # Server-selected, filesystem-safe name. Never derived from user input.
-    server_file_name: str = ""
-    # Caller-requested display label. Only populated for authorized output.
-    display_label: Optional[str] = None
+
+    # Completion receipt (see docs/analytics-export-receipts.md). Metadata only:
+    # scope, policy revision, counts and the output digest, never entries.
+    receipt: dict[str, Any] | None = None
     # Verifiable tenant data export manifest binding record classes and redaction policy.
     manifest: Optional["TenantExportManifest"] = None
 
@@ -515,9 +519,13 @@ def verify_tenant_export_manifest(
 
     return (len(errors) == 0, errors)
 
-    # Completion receipt (see docs/analytics-export-receipts.md). Metadata only:
-    # scope, policy revision, counts and the output digest, never entries.
-    receipt: dict[str, Any] | None = None
+
+def sanitize_display_label(label: Optional[str]) -> Optional[str]:
+    """Return a bounded, printable display label. Never used for filesystem paths."""
+    if label is None:
+        return None
+    cleaned = "".join(ch for ch in str(label) if ch.isprintable())
+    return cleaned[:128]
 
 
 def resolve_consent_state(entries: List[LogEntry]) -> Tuple[Optional[str], str]:
@@ -547,14 +555,6 @@ def resolve_consent_state(entries: List[LogEntry]) -> Tuple[Optional[str], str]:
     if granted:
         return revision, CONSENT_STATE_GRANTED
     return revision, CONSENT_STATE_WITHDRAWN
-
-
-def sanitize_display_label(label: Optional[str]) -> Optional[str]:
-    """Return a bounded, printable display label. Never used for filesystem paths."""
-    if label is None:
-        return None
-    cleaned = "".join(ch for ch in str(label) if ch.isprintable())
-    return cleaned[:128]
 
 
 def export_policy_revision(policy: ExportPolicy) -> str:
@@ -669,7 +669,10 @@ class ExportManager:
         start_time: Optional[float] = None,
         end_time: Optional[float] = None,
     ) -> Tuple[Optional[ExportArtifact], str, int]:
-        """Create an export artifact from the given or stored log entries.
+        """Create an export of ``entries`` (or the processor's buffer).
+
+        ``requested_max_entries`` is the limit the requester asked for, if
+        any; it is only recorded in the completion receipt's scope.
 
         ``start_time`` and ``end_time`` are UTC epoch-second boundaries that
         bound which entries are considered before any storage access.  The range
@@ -708,8 +711,11 @@ class ExportManager:
                 return None, "analytics_store_unavailable", 0
             if entries is not None:
                 entries_filtered = list(entries)
+                entry_source = "explicit"
             else:
                 entries_filtered = list(self._processor._entries[:])
+                entry_source = "processor"
+            candidate_count = len(entries_filtered)
 
             # Apply date-range filter before any other processing.
             if bounded_start is not None:
@@ -743,12 +749,15 @@ class ExportManager:
                 )
             except Exception:
                 return None, "analytics_store_unavailable", 0
-            consent_revision, consent_state = resolve_consent_state(entries_filtered)
+            exported_entries = sorted(
+                entries_filtered,
+                key=lambda entry: entry.timestamp_epoch_seconds,
+            )[:count]
+            consent_revision, consent_state = resolve_consent_state(exported_entries)
             payload_bytes = len(serialized.encode("utf-8"))
             output_digest = hashlib.sha256(serialized.encode("utf-8")).hexdigest()
             checksum = output_digest[:16]
             artifact_id = self.generate_export_id()
-            exported_entries = entries_filtered[:count]
             record_classes = [classify_record_class(e) for e in exported_entries]
             redaction_version = "harpocrates-redaction-v1"
             manifest = build_tenant_export_manifest(
@@ -773,11 +782,20 @@ class ExportManager:
                 rollout_phase=rollout_phase,
                 redaction_version=redaction_version,
                 encryption_at_rest=False,
-                consent_policy_revision=consent_revision,
-                consent_state=consent_state,
                 server_file_name=self.generate_server_file_name(artifact_id, use_compress),
                 display_label=sanitize_display_label(display_label) if export_token_verified else None,
+                consent_policy_revision=consent_revision,
+                consent_state=consent_state,
                 manifest=manifest,
+            )
+            artifact.receipt = self._build_receipt(
+                artifact,
+                policy=policy,
+                entry_source=entry_source,
+                candidate_count=candidate_count,
+                export_token_verified=export_token_verified,
+                requested_max_entries=requested_max_entries,
+                output_digest=output_digest,
             )
             if len(self._artifacts) >= self._max_artifacts_memory:
                 if self._artifact_queue:
@@ -786,6 +804,51 @@ class ExportManager:
             self._artifacts[artifact_id] = artifact
             self._artifact_queue.append(artifact_id)
             return artifact, serialized, count
+
+    @staticmethod
+    def _build_receipt(
+        artifact: ExportArtifact,
+        *,
+        policy: ExportPolicy,
+        entry_source: str,
+        candidate_count: int,
+        export_token_verified: bool,
+        requested_max_entries: int | None,
+        output_digest: str,
+    ) -> dict[str, Any]:
+        """Completion receipt for ``artifact``: built from settings, counts and
+        digests only, so no entry field (ids, messages, labels, account or
+        session tags) can reach it."""
+        return {
+            "receipt_version": EXPORT_RECEIPT_VERSION,
+            "artifact_id": artifact.artifact_id,
+            "completed_at_epoch_seconds": artifact.generated_at_epoch_seconds,
+            "scope": {
+                "entry_source": entry_source,
+                "requested_max_entries": (
+                    requested_max_entries
+                    if isinstance(requested_max_entries, int) and not isinstance(requested_max_entries, bool)
+                    else None
+                ),
+                "candidate_count": candidate_count if export_token_verified else None,
+                "exported_count": artifact.entry_count,
+                "max_entries": policy.max_artifacts_per_export,
+                "max_bytes": policy.max_artifact_bytes,
+                "include_sampled_out_events": policy.include_sampled_out_events,
+                "export_token_verified": bool(export_token_verified),
+                "compress": artifact.compress,
+                "rollout_phase": artifact.rollout_phase,
+            },
+            "policy_revision": export_policy_revision(policy),
+            "consent_policy_revision": (
+                artifact.consent_policy_revision if export_token_verified else None
+            ),
+            "consent_schema_version": CONSENT_SCHEMA_VERSION,
+            "redaction_version": artifact.redaction_version,
+            "format_version": artifact.schema_version,
+            "output_digest": "sha256:" + output_digest,
+            "payload_bytes": artifact.payload_bytes,
+        }
 
     def verify_artifact_manifest(
         self,

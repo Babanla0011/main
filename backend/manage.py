@@ -6,8 +6,6 @@ Usage (run from ``backend/`` with ``DATABASE_URL`` set)::
     python manage.py [--json] drift
     python manage.py [--json] retention (--dry-run | --run) [--batch-size N]
     python manage.py [--json] reconcile [--limit N]
-    python manage.py [--json] rebuild-index [--limit N]
-    python manage.py [--json] projection-reconcile --start-ledger N --end-ledger N --contract-id ID
 
 Exit codes:
 
@@ -287,13 +285,6 @@ def build_parser() -> argparse.ArgumentParser:
     )
     reconcile.set_defaults(handler=_cmd_reconcile)
 
-    rebuild = sub.add_parser(
-        "rebuild-index",
-        help="dry-run an index rebuild and report differences (live index untouched)",
-    )
-    rebuild.add_argument("--limit", type=_positive_int, default=1000)
-    rebuild.set_defaults(handler=_cmd_rebuild_index)
-
     projection_reconcile = sub.add_parser(
         "projection-reconcile",
         help="compare chain lifecycle events with indexed proof projections (read-only)",
@@ -327,6 +318,13 @@ def build_parser() -> argparse.ArgumentParser:
         help="Soroban RPC URL (default: SOROBAN_RPC_URL or STELLAR_RPC_URL)",
     )
     projection_reconcile.set_defaults(handler=_cmd_projection_reconcile)
+
+    rebuild = sub.add_parser(
+        "rebuild-index",
+        help="dry-run an index rebuild and report differences (live index untouched)",
+    )
+    rebuild.add_argument("--limit", type=_positive_int, default=1000)
+    rebuild.set_defaults(handler=_cmd_rebuild_index)
 
     return parser
 

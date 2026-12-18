@@ -61,6 +61,16 @@ from chain_indexer import (
 )
 
 
+
+@pytest.fixture(autouse=True)
+def _reset_in_memory_indexer_state():
+    """Checkpoint manifests persisted by one poll must not leak into the next test."""
+    import db
+
+    db._INDEXER_STATE.clear()
+    yield
+    db._INDEXER_STATE.clear()
+
 # ---------------------------------------------------------------------------
 # Test Fixtures & Helpers
 # ---------------------------------------------------------------------------
@@ -391,6 +401,23 @@ def test_poll_indexer_once_resumes_from_stored_cursor(mock_fetch_events, mock_la
     # Run 2: Restart simulation. Stored cursor is present.
     # It must query using cursor="cursor-501" instead of start_ledger.
     mock_fetch_events.reset_mock()
+    mock_fetch_events.return_value = {
+        "cursor": "cursor-502",
+        "latestLedger": 502,
+        "events": [],
+    }
+
+    summary2 = poll_indexer_once(contract_id=DUMMY_CONTRACT)
+    assert summary2["indexed"] == 0
+    mock_fetch_events.assert_called_with(
+        rpc_url=DEFAULT_SOROBAN_RPC_URL,
+        contract_id=DUMMY_CONTRACT,
+        start_ledger=None,
+        cursor="cursor-501",
+        limit=50,
+        timeout=INDEXER_DEFAULT_TIMEOUT,
+    )
+    assert get_indexer_cursor() == "cursor-502"
 
 
 def test_poll_rejects_batch_over_admission_limit_without_advancing_cursor(monkeypatch):
@@ -407,6 +434,91 @@ def test_poll_rejects_batch_over_admission_limit_without_advancing_cursor(monkey
         },
     ]
     monkeypatch.setattr("chain_indexer.INDEXER_MAX_PAGE_SIZE", 1)
+
+    with (
+        mock.patch("chain_indexer.get_indexer_cursor", return_value="cursor-before"),
+        mock.patch("chain_indexer.save_indexer_cursor") as save_cursor,
+        mock.patch(
+            "chain_indexer.fetch_contract_events",
+            return_value={"cursor": "cursor-after", "events": events},
+        ) as fetch_events,
+        mock.patch("chain_indexer.insert_indexed_proof_event") as insert_event,
+    ):
+        with pytest.raises(RuntimeError, match="batch.*limit"):
+            poll_indexer_once(contract_id=DUMMY_CONTRACT, limit=10)
+
+    fetch_events.assert_called_once()
+    assert fetch_events.call_args.kwargs["limit"] == 1
+    insert_event.assert_not_called()
+    save_cursor.assert_not_called()
+
+
+def test_poll_retries_partial_database_write_from_last_cursor():
+    events = [
+        {
+            "txHash": DUMMY_TX_1,
+            "id": "0000000700-0000000001",
+            "topic": ["proof", "revoke", DUMMY_PROOF_1],
+        },
+        {
+            "txHash": DUMMY_TX_2,
+            "id": "0000000700-0000000002",
+            "topic": ["proof", "revoke", DUMMY_PROOF_2],
+        },
+    ]
+    with (
+        mock.patch("chain_indexer.get_indexer_cursor", return_value="cursor-before"),
+        mock.patch("chain_indexer.save_indexer_cursor") as save_cursor,
+        mock.patch(
+            "chain_indexer.fetch_contract_events",
+            return_value={"cursor": "cursor-after", "events": events},
+        ) as fetch_events,
+        mock.patch(
+            "chain_indexer.insert_indexed_proof_event",
+            side_effect=[
+                ({"id": 1}, True),
+                RuntimeError("database write failed"),
+                ({"id": 1}, False),
+                ({"id": 2}, True),
+            ],
+        ),
+        mock.patch("chain_indexer.queue_webhook_deliveries"),
+    ):
+        with pytest.raises(RuntimeError, match="database write failed"):
+            poll_indexer_once(contract_id=DUMMY_CONTRACT)
+
+        save_cursor.assert_not_called()
+        summary = poll_indexer_once(contract_id=DUMMY_CONTRACT)
+
+    assert fetch_events.call_count == 2
+    assert all(
+        call.kwargs["cursor"] == "cursor-before"
+        for call in fetch_events.call_args_list
+    )
+    assert summary["duplicates"] == 1
+    assert summary["indexed"] == 1
+    save_cursor.assert_called_once_with(indexer_id="soroban_events", cursor="cursor-after", ledger=None)
+
+
+# ---------------------------------------------------------------------------
+# Webhook Dispatch Queueing
+# ---------------------------------------------------------------------------
+
+
+@mock.patch("chain_indexer.queue_webhook_deliveries")
+def test_webhook_deliveries_queued_for_new_indexed_event(mock_queue_webhook):
+    events = [
+        {
+            "txHash": "99" * 32,
+            "id": "0000000900-0000000001",
+            "topic": ["proof", "revoke", DUMMY_PROOF_1],
+        }
+    ]
+    summary = process_events_batch(events, contract_id=DUMMY_CONTRACT)
+    assert summary["indexed"] == 1
+    assert mock_queue_webhook.called
+    event_id = mock_queue_webhook.call_args[0][0]
+    assert isinstance(event_id, int)
 
 
 # ---------------------------------------------------------------------------
@@ -483,6 +595,202 @@ def test_indexed_revocation_appears_in_api_proofs():
         assert events[0]["event_type"] == "revoke"
         assert events[0]["proof_id"] == "ff" * 32
         assert events[0]["tx_status"] == "revoked"
+
+
+# ---------------------------------------------------------------------------
+# Index Rebuild Dry-Run: temporary projection with deterministic fingerprints
+# ---------------------------------------------------------------------------
+
+
+def _synthetic_events() -> list[dict]:
+    return [
+        {
+            "txHash": DUMMY_TX_1,
+            "id": "0000000300-0000000001",
+            "topic": ["proof", "revoke", DUMMY_PROOF_1],
+        },
+        {
+            "txHash": DUMMY_TX_2,
+            "id": "0000000301-0000000002",
+            "topic": ["proof", "history", DUMMY_PROOF_2],
+            "value": {"action": 4, "reason_code": 2, "actor": "GADMIN"},
+        },
+    ]
+
+
+def test_projection_fingerprint_is_deterministic_and_order_independent():
+    events = _synthetic_events()
+    proj_a = build_index_projection(events, contract_id=DUMMY_CONTRACT)
+    proj_b = build_index_projection(list(reversed(events)), contract_id=DUMMY_CONTRACT)
+    fp_a = compute_projection_fingerprint(proj_a)
+    fp_b = compute_projection_fingerprint(proj_b)
+    assert fp_a == fp_b
+    assert fp_a == compute_projection_fingerprint(proj_a)
+    assert len(fp_a) == 64
+
+
+def test_dry_run_reports_differences_without_touching_live_index():
+    live_before = list_proof_events()
+    live_cursor_before = get_indexer_cursor("soroban_events")
+
+    events = _synthetic_events()
+    live_projection = build_index_projection(events[:1], contract_id=DUMMY_CONTRACT)
+
+    report = rebuild_index_dry_run(
+        events,
+        contract_id=DUMMY_CONTRACT,
+        live_projection=live_projection,
+    )
+    assert report["dry_run"] is True
+    assert report["live_fingerprint"] == compute_projection_fingerprint(live_projection)
+    assert report["rebuilt_fingerprint"] != report["live_fingerprint"]
+    assert report["added"] == [DUMMY_TX_2 + ":1"] or len(report["added"]) == 1
+    assert report["removed"] == []
+
+    # Live index and cursor are untouched.
+    assert list_proof_events() == live_before
+    assert get_indexer_cursor("soroban_events") == live_cursor_before
+
+
+def test_dry_run_matching_projection_reports_no_differences():
+    events = _synthetic_events()
+    live_projection = build_index_projection(events, contract_id=DUMMY_CONTRACT)
+    report = rebuild_index_dry_run(
+        events,
+        contract_id=DUMMY_CONTRACT,
+        live_projection=live_projection,
+    )
+    assert report["live_fingerprint"] == report["rebuilt_fingerprint"]
+    assert report["added"] == []
+    assert report["removed"] == []
+    assert report["changed"] == []
+
+
+def test_diff_projections_detects_changed_entries():
+    events = _synthetic_events()
+    live = build_index_projection(events, contract_id=DUMMY_CONTRACT)
+    altered = build_index_projection(events, contract_id=DUMMY_CONTRACT)
+    key = next(iter(altered))
+    altered[key] = dict(altered[key], event_type="tampered")
+    diff = diff_projections(live, altered)
+    assert diff["changed"] == [key]
+    assert diff["added"] == []
+    assert diff["removed"] == []
+
+
+def test_dry_run_skips_malformed_events_fail_closed():
+    events = _synthetic_events() + [{"txHash": "", "id": "bad", "topic": []}]
+    report = rebuild_index_dry_run(events, contract_id=DUMMY_CONTRACT, live_projection={})
+    assert report["skipped"] >= 1
+    assert report["dry_run"] is True
+
+
+# ---------------------------------------------------------------------------
+# Contract Identity Consistency Validation
+# ---------------------------------------------------------------------------
+
+OTHER_CONTRACT = "CBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBXGI"
+
+
+def test_process_events_batch_rejects_contract_identity_change_before_projection():
+    """If contractId changes mid-page, reject the entire page before projecting any event."""
+    events = [
+        {
+            "txHash": "e1" * 32,
+            "id": "0000000600-0000000001",
+            "contractId": DUMMY_CONTRACT,
+            "topic": ["proof", "revoke", DUMMY_PROOF_1],
+        },
+        {
+            "txHash": "e2" * 32,
+            "id": "0000000600-0000000002",
+            "contractId": OTHER_CONTRACT,
+            "topic": ["proof", "revoke", DUMMY_PROOF_2],
+        },
+    ]
+
+    with (
+        mock.patch("chain_indexer.insert_indexed_proof_event") as mock_insert,
+        mock.patch("chain_indexer.queue_webhook_deliveries") as mock_webhook,
+    ):
+        with pytest.raises(ContractIdentityConflictError, match="Contract identity changed"):
+            process_events_batch(events, contract_id=DUMMY_CONTRACT)
+
+        mock_insert.assert_not_called()
+        mock_webhook.assert_not_called()
+
+
+@mock.patch("chain_indexer.fetch_contract_events")
+def test_poll_indexer_once_keeps_committed_cursor_unchanged_on_conflicting_page(mock_fetch_events):
+    """A page with a conflicting contractId must fail closed and leave the committed cursor unchanged."""
+    save_indexer_cursor("soroban_events", "cursor-committed-600", ledger=600)
+
+    mock_fetch_events.return_value = {
+        "cursor": "cursor-should-not-commit-601",
+        "latestLedger": 601,
+        "events": [
+            {
+                "txHash": "f1" * 32,
+                "id": "0000000601-0000000001",
+                "contractId": DUMMY_CONTRACT,
+                "topic": ["proof", "revoke", DUMMY_PROOF_1],
+            },
+            {
+                "txHash": "f2" * 32,
+                "id": "0000000601-0000000002",
+                "contractId": OTHER_CONTRACT,
+                "topic": ["proof", "history", DUMMY_PROOF_2],
+                "value": {"action": 4},
+            },
+        ],
+    }
+
+    with mock.patch("chain_indexer.insert_indexed_proof_event") as mock_insert:
+        with pytest.raises(ContractIdentityConflictError):
+            poll_indexer_once(contract_id=DUMMY_CONTRACT)
+
+        mock_insert.assert_not_called()
+
+    assert get_indexer_cursor("soroban_events") == "cursor-committed-600"
+
+
+def test_validate_event_page_contract_identity_boundary_cases():
+    # Without expected_contract_id, conflicting contract IDs inside the page are still rejected.
+    with pytest.raises(ContractIdentityConflictError):
+        validate_event_page_contract_identity(
+            [
+                {"contractId": DUMMY_CONTRACT, "txHash": DUMMY_TX_1},
+                {"contract_id": OTHER_CONTRACT, "txHash": DUMMY_TX_2},
+            ],
+            expected_contract_id=None,
+        )
+
+    # Conflicting camelCase vs snake_case contract ID on the same event is rejected.
+    with pytest.raises(ContractIdentityConflictError, match="Conflicting contractId/contract_id"):
+        validate_event_page_contract_identity(
+            [{"contractId": DUMMY_CONTRACT, "contract_id": OTHER_CONTRACT}],
+            expected_contract_id=DUMMY_CONTRACT,
+        )
+
+    # Empty/whitespace contractId is rejected.
+    with pytest.raises(ContractIdentityConflictError, match="Invalid contractId"):
+        validate_event_page_contract_identity(
+            [{"contractId": "   "}],
+            expected_contract_id=DUMMY_CONTRACT,
+        )
+
+    # Consistent explicit contract IDs and omitted contract IDs pass.
+    assert (
+        validate_event_page_contract_identity(
+            [
+                {"contractId": DUMMY_CONTRACT},
+                {"txHash": DUMMY_TX_1},
+                {"contract_id": DUMMY_CONTRACT},
+            ],
+            expected_contract_id=DUMMY_CONTRACT,
+        )
+        == DUMMY_CONTRACT
+    )
 
 
 # ---------------------------------------------------------------------------

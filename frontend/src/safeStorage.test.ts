@@ -1,10 +1,13 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import {
+  addCrossTabStorageListener,
+  createIsolatedSafeStorage,
+  createIsolatedStateContainer,
   safeLocalStorage,
   safeSessionStorage,
   STORAGE_KEY,
   VAULT_STORAGE_KEY,
-  addCrossTabStorageListener,
+  VaultStorageError,
 } from './safeStorage'
 
 describe.each([
@@ -137,6 +140,48 @@ describe.each([
   })
 })
 
+describe('Isolated storage containers', () => {
+  it('conforms to standard Storage interface and isolates mutations in memory', () => {
+    const container = createIsolatedStateContainer()
+    expect(container.length).toBe(0)
+    expect(container.getItem('key1')).toBeNull()
+
+    container.setItem('key1', 'val1')
+    container.setItem('key2', 'val2')
+    expect(container.length).toBe(2)
+    expect(container.getItem('key1')).toBe('val1')
+    expect(container.key(0)).toBe('key1')
+
+    container.removeItem('key1')
+    expect(container.length).toBe(1)
+    expect(container.getItem('key1')).toBeNull()
+
+    container.clear()
+    expect(container.length).toBe(0)
+    expect(container.getItem('key2')).toBeNull()
+  })
+
+  it('createIsolatedSafeStorage isolates UI preferences without touching window storage', () => {
+    window.localStorage.clear()
+    window.sessionStorage.clear()
+
+    const isolatedStorage = createIsolatedSafeStorage()
+    isolatedStorage.setUiPreferences({
+      currentView: 'studio',
+      vaultRecoveryRehearsed: true,
+    })
+
+    expect(isolatedStorage.getUiPreferences()).toEqual({
+      currentView: 'studio',
+      vaultRecoveryRehearsed: true,
+    })
+
+    // Browser storages remain completely untouched
+    expect(window.localStorage.getItem(STORAGE_KEY)).toBeNull()
+    expect(window.sessionStorage.getItem(STORAGE_KEY)).toBeNull()
+  })
+})
+
 describe('addCrossTabStorageListener', () => {
   beforeEach(() => {
     window.localStorage.clear()
@@ -253,5 +298,23 @@ describe('addCrossTabStorageListener', () => {
 
     expect(listener).toHaveBeenCalledOnce()
     unsubscribe()
+  })
+
+  it('onKeyChange never fires for sessionStorage or isolated targets', () => {
+    const listener = vi.fn()
+    const unsubSession = safeSessionStorage.onKeyChange(VAULT_STORAGE_KEY, listener)
+    const unsubIsolated = createIsolatedSafeStorage().onKeyChange(VAULT_STORAGE_KEY, listener)
+
+    window.dispatchEvent(
+      new StorageEvent('storage', {
+        key: VAULT_STORAGE_KEY,
+        newValue: 'new-envelope',
+        storageArea: window.localStorage,
+      })
+    )
+
+    expect(listener).not.toHaveBeenCalled()
+    unsubSession()
+    unsubIsolated()
   })
 })

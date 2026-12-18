@@ -12,7 +12,7 @@
   "layers": {
     "api": {
       "api_version": 1,
-      "schema_sha256": "786ed3a7a694af5f20cdad7ce105282c9bc3479a266806ee82606191f6cb4910"
+      "schema_sha256": "f8b6369c582773d491aca961e1ef11e662a9bf76b6281033ccd5e4c9be1a1ae2"
     },
     "circuit": {
       "circuit_version": 2,

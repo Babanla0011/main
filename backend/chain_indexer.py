@@ -13,7 +13,7 @@ Decodes events into proof_events rows idempotently (unique on tx_hash + event_in
 validates that every event in a fetched page belongs to a single consistent contract
 identity before projection (rejecting conflicting pages without advancing the cursor),
 persists the ledger cursor, queues webhook deliveries, skips and counts unknown topics,
-bounds page size, and backs off exponentially on RPC errors.
+admits at most one bounded page at a time, and backs off on RPC or database errors.
 
 Proof identifiers:
 Accepts 32-byte hex strings (with optional 0x prefix), 32-byte raw values, and exact
@@ -44,6 +44,7 @@ from db import (
     get_indexer_checkpoint_manifest,
     get_indexer_cursor,
     insert_indexed_proof_event,
+    list_proof_events,
     save_indexer_checkpoint_manifest,
     save_indexer_cursor,
 )
@@ -839,8 +840,15 @@ def process_events_batch(
 
     Validates every event's contract identity before projection, decodes lifecycle events,
     inserts them idempotently into proof_events, queues webhooks for newly written events,
-    and tracks unknown topics.
+    and tracks unknown topics. The complete batch is admitted before any database writes
+    are attempted.
     """
+    admission_limit = _bounded_page_size(max_events)
+    if len(events) > admission_limit:
+        raise IndexerBackpressureError(
+            f"event batch of {len(events)} exceeds admission limit {admission_limit}"
+        )
+
     validate_event_page_contract_identity(events, expected_contract_id=contract_id)
 
     summary = {
@@ -1086,6 +1094,8 @@ def poll_indexer_once(
     )
 
     events = rpc_result.get("events") or []
+    if not isinstance(events, list):
+        raise RuntimeError("Soroban RPC events must be a list")
     observed_ledger = _extract_observed_ledger(
         rpc_result,
         events,
@@ -1104,7 +1114,11 @@ def poll_indexer_once(
             current_ledger=observed_ledger,
         )
 
-    summary = process_events_batch(events, contract_id=active_contract_id)
+    summary = process_events_batch(
+        events,
+        contract_id=active_contract_id,
+        max_events=page_limit,
+    )
 
     new_cursor = rpc_result.get("cursor")
     effective_cursor: str | None = None

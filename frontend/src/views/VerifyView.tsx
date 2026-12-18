@@ -1,7 +1,24 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
-import { ArrowLeftRight, CheckCircle2, Copy, Download, Eye, FileText, Loader2, RefreshCw, Upload, WifiOff, XCircle } from 'lucide-react'
+import { useMemo, useRef, useState } from 'react'
+import {
+  ArrowLeftRight,
+  CheckCircle2,
+  Copy,
+  Download,
+  Eye,
+  FileText,
+  Info,
+  Loader2,
+  RefreshCw,
+  ShieldAlert,
+  ShieldCheck,
+  ShieldQuestion,
+  Upload,
+  WifiOff,
+  XCircle,
+} from 'lucide-react'
 import type { UseVerificationReturn } from '../hooks/useVerification'
 import { useIssuerTrust } from '../hooks/useIssuerTrust'
+import { explainVerificationTrust } from '../services/verificationFlow'
 import { ChainProofPanel } from '../components/ChainProofPanel'
 import { DisputePanel } from '../components/DisputePanel'
 import { EventList } from '../components/EventList'
@@ -9,7 +26,10 @@ import { ReceiptComparisonView } from '../components/ReceiptComparisonView'
 import { ShareVerificationLink } from '../components/ShareVerificationLink'
 import { VerifierSetStatusPanel } from '../components/VerifierSetStatusPanel'
 import VerificationTimeline from '../components/VerificationTimeline'
+import { VerificationDetailExplorer } from '../components/VerificationDetailExplorer'
+import { buildVerificationDetails } from '../services/verificationFlow'
 import { VerificationResultTabs } from '../components/VerificationResultTabs'
+import { resolveVerifiedStatementIdentity } from '../services/verificationFlow'
 import { shortHash } from '../utils'
 import ProvenanceCard from '../provenance/ProvenanceCard'
 import type { ProvenanceRecord } from '../provenance/provenanceModel'
@@ -17,13 +37,18 @@ import { CONTRACT_NETWORK_PASSPHRASE } from '../stellar'
 import type { VerificationShareLinkInput } from '../verificationShareLink'
 import { tryParseManifest } from '../batchVerifier'
 import {
-  buildVerificationExportPreview,
-  createVerificationRevisionGuard,
-  explainVerificationTrust,
-  resolveVerifiedStatementIdentity,
-  serializeVerificationExportPreview,
+  buildVerificationDimensions,
+  createCachedVerificationEntry,
+  resolveCachedVerificationResult,
+  type CachedVerificationEntry,
   type TrustDimensionState,
-  type TrustModel,
+  type VerificationContextIdentity,
+} from '../services/verificationFlow'
+import { createVerificationRevisionGuard } from '../services/verificationFlow'
+import { parseReceiptComparisonShareUrl } from '../services/receiptComparison'
+import {
+  buildVerificationExportPreview,
+  serializeVerificationExportPreview,
   type VerificationExportPreview,
 } from '../services/verificationFlow'
 
@@ -90,6 +115,16 @@ export function VerifyView({ wallet, networkMismatch, verification, provenanceRe
   const [exportPreview, setExportPreview] = useState<VerificationExportPreview | null>(null)
   const [exportFeedback, setExportFeedback] = useState<string | null>(null)
 
+  const initialComparison = useMemo(() => {
+    if (typeof window === 'undefined' || !window.location?.hash) return null
+    if (!window.location.hash.includes('compare=')) return null
+    const parsed = parseReceiptComparisonShareUrl(window.location.hash)
+    return parsed.ok ? parsed : null
+  }, [])
+
+  const [showComparison, setShowComparison] = useState(() => initialComparison !== null)
+
+  // Keep videoHashInput synced when verifyHash updates externally
   const [prevVerifyHash, setPrevVerifyHash] = useState(verifyHash)
   if (verifyHash !== prevVerifyHash) {
     setPrevVerifyHash(verifyHash)
@@ -230,9 +265,97 @@ export function VerifyView({ wallet, networkMismatch, verification, provenanceRe
     }
   }
 
+  const currentContext = useMemo<VerificationContextIdentity>(() => ({
+    statement: {
+      videoHash: (videoHashInput || verifyHash).trim(),
+      proofId: proofIdInput.trim() || null,
+      metadataHash: chainProof?.metadataHash ?? provenanceRecord?.metadata.metadataHash ?? null,
+    },
+    trustSnapshot: {
+      network: provenanceRecord?.network.passphrase || CONTRACT_NETWORK_PASSPHRASE,
+      contractId: CONTRACT_ID,
+      offline,
+      networkMismatch: networkMismatch ?? null,
+    },
+  }), [
+    videoHashInput,
+    verifyHash,
+    proofIdInput,
+    chainProof?.metadataHash,
+    provenanceRecord?.metadata.metadataHash,
+    provenanceRecord?.network.passphrase,
+    offline,
+    networkMismatch,
+  ])
+
+  const resultSignature =
+    status === 'success' && verifyResult ? `${status}:${verifyHash}:${verifyResult}` : null
+
+  const [boundSuccess, setBoundSuccess] = useState<{
+    signature: string | null
+    entry: CachedVerificationEntry<string> | null
+  }>(() => ({
+    signature: resultSignature,
+    entry:
+      resultSignature && !networkMismatch
+        ? createCachedVerificationEntry(currentContext, verifyResult)
+        : null,
+  }))
+
+  if (boundSuccess.signature !== resultSignature) {
+    setBoundSuccess({
+      signature: resultSignature,
+      entry:
+        resultSignature && !networkMismatch
+          ? createCachedVerificationEntry(currentContext, verifyResult)
+          : null,
+    })
+  }
+
+  const cachedSuccess = boundSuccess.entry
+
+  const cacheResolution = useMemo(
+    () => resolveCachedVerificationResult(cachedSuccess, currentContext),
+    [cachedSuccess, currentContext],
+  )
+  const isStaleSuccess = status === 'success' && !cacheResolution.usable
+  const effectiveStatus = isStaleSuccess ? 'idle' : status
+  const staleResultMessage = isStaleSuccess
+    ? cacheResolution.reason === 'NETWORK_MISMATCH'
+      ? 'Verification context mismatch: resolve the network mismatch and run a fresh verification.'
+      : 'Verification context changed. Run a fresh verification to confirm this artifact.'
+    : null
+
+  const issuerTrust = useIssuerTrust({
+    issuer: chainProof?.issuer ?? null,
+    expiresAt: chainProof?.expiresAt ?? null,
+    enabled: !offline && chainProof !== null,
+  })
+
+  const hasTrustContext =
+    !manifestError &&
+    (chainProof !== null ||
+      errorCode === 'INVALID_EVIDENCE' ||
+      errorCode === 'METADATA_ENVELOPE_MISMATCH' ||
+      (offline && status === 'success'))
+
+  const trustExplanation = useMemo(
+    () =>
+      hasTrustContext
+        ? explainVerificationTrust({
+            offline,
+            status,
+            errorCode,
+            issuerTrustState: chainProof ? issuerTrust.state : null,
+            chainProof,
+          })
+        : null,
+    [hasTrustContext, offline, status, errorCode, chainProof, issuerTrust.state],
+  )
+
   const shareLinkInput = useMemo((): VerificationShareLinkInput | null => {
     const activeHash = statementIdentity.statementDigest || videoHashInput || verifyHash
-    if (status !== 'success' || !activeHash || !CONTRACT_ID) return null
+    if (effectiveStatus !== 'success' || !activeHash || !CONTRACT_ID) return null
     const matchedEvent =
       statementIdentity.matchingEvents[0] ??
       events.find((event) => event.proof_id && event.video_hash === activeHash) ??
@@ -256,77 +379,56 @@ export function VerifyView({ wallet, networkMismatch, verification, provenanceRe
       transactionRef: provenanceRecord?.ledger.transactionHash || matchedEvent?.tx_hash || undefined,
       tier,
     }
-  }, [status, statementIdentity, videoHashInput, verifyHash, events, proofIdInput, chainProof, provenanceRecord])
+  }, [effectiveStatus, statementIdentity, videoHashInput, verifyHash, events, proofIdInput, chainProof, provenanceRecord])
 
-  const issuerTrust = useIssuerTrust({
-    issuer: chainProof?.issuer ?? null,
-    expiresAt: chainProof?.expiresAt ?? null,
-  })
+  const showTrustDimensions =
+    !isStaleSuccess && (status !== 'idle' || !!chainProof || events.length > 0 || !!errorCode)
 
-  const [showComparison, setShowComparison] = useState(false)
-  const [prevStatementDigest, setPrevStatementDigest] = useState<string | null>(null)
-  const currentDigest = statementIdentity.statementDigest ?? null
-  if (currentDigest !== prevStatementDigest) {
-    setPrevStatementDigest(currentDigest)
-    if (showComparison && currentDigest !== prevStatementDigest && prevStatementDigest !== null) {
-      setShowComparison(false)
-    }
-  }
+  const trustModel = useMemo(() => {
+    const hasHarpocratesMetadata =
+      errorCode === 'METADATA_ENVELOPE_MISMATCH'
+        ? false
+        : effectiveStatus === 'success' &&
+          /(Confirmed:|Metadata only:|Locally verified:)/i.test(verifyResult)
+    return buildVerificationDimensions({
+      hasHarpocratesMetadata,
+      metadataEnvelopeMismatch: errorCode === 'METADATA_ENVELOPE_MISMATCH',
+      onChain: chainProof,
+      events,
+      offline,
+      errorCode,
+    })
+  }, [effectiveStatus, verifyResult, chainProof, events, offline, errorCode])
 
-  const initialComparison: { left: string | null; right: string | null } | null = null
-
-  // isStaleSuccess: a previous success result is showing while a new verification is running.
-  const isStaleSuccess = status !== 'success' && status !== 'idle' && !!verifyHash && !!verifyResult && !isVerifying
-  const staleResultMessage: string | null = null
-
-  const trustExplanation = useMemo(
-    () =>
-      explainVerificationTrust({
-        status,
-        offline,
-        errorCode,
-        chainProof,
-        events,
-      }),
-    [status, offline, errorCode, chainProof, events],
-  )
-
-  const showTrustDimensions = !offline && (status === 'success' || status === 'error') && !manifestError
-  const trustModel: TrustModel = useMemo(() => {
-    const overall = trustExplanation.overall
-    const hasFailure = overall === 'failed'
-    const revocationState: TrustDimensionState =
-      offline ? 'not_applicable' : chainProof?.status === 2 ? 'failed' : chainProof?.status === 3 ? 'failed' : chainProof ? 'verified' : 'unverified'
-    const corroborationState: TrustDimensionState =
-      offline ? 'not_applicable' : events.length > 0 ? 'verified' : 'unverified'
-    const envelopeState: TrustDimensionState =
-      errorCode === 'METADATA_ENVELOPE_MISMATCH' ? 'failed' : errorCode === 'INVALID_EVIDENCE' ? 'failed' : status === 'success' ? 'verified' : 'unverified'
-    return {
-      overall,
-      hasFailure,
-      dimensions: {
-        envelope: {
-          key: 'envelope',
-          label: 'Embedded envelope',
-          summary: offline ? 'Validated locally.' : envelopeState === 'verified' ? 'Valid Harpocrates metadata found.' : envelopeState === 'failed' ? 'Envelope invalid or mismatched.' : 'Not verified.',
-          state: envelopeState,
-        },
-        revocation: {
-          key: 'revocation',
-          label: 'Revocation status',
-          // Never label a skipped online revocation check as passed.
-          summary: offline ? 'Not checked (offline mode). No trust decision made.' : revocationState === 'verified' ? 'Active on-chain record.' : revocationState === 'failed' ? 'Revoked or expired.' : 'Not loaded.',
-          state: revocationState,
-        },
-        corroboration: {
-          key: 'corroboration',
-          label: 'Backend corroboration',
-          summary: offline ? 'Not queried (offline mode).' : corroborationState === 'verified' ? `${events.length} corroborating event${events.length === 1 ? '' : 's'}.` : 'No backend events found.',
-          state: corroborationState,
-        },
-      },
-    }
-  }, [offline, status, errorCode, chainProof, events, trustExplanation])
+  const verificationDetails = useMemo(() => {
+    const activeHash = videoHashInput || verifyHash
+    return buildVerificationDetails({
+      videoHash: activeHash,
+      hasHarpocratesMetadata:
+        offline
+          ? status === 'success' && !errorCode
+          : status === 'success' || events.length > 0,
+      events,
+      onChain: chainProof,
+      proofId: proofIdInput || revocationProofId,
+      tier: shareLinkInput?.tier,
+      metadataHash: chainProof?.metadataHash || provenanceRecord?.metadata.metadataHash || null,
+      offline,
+      errorCode,
+    })
+  }, [
+    videoHashInput,
+    verifyHash,
+    offline,
+    status,
+    errorCode,
+    events,
+    chainProof,
+    proofIdInput,
+    revocationProofId,
+    shareLinkInput?.tier,
+    provenanceRecord?.metadata.metadataHash,
+  ])
 
   return (
     <section className="workspace app-page verify-page" id="verify">
@@ -403,6 +505,7 @@ export function VerifyView({ wallet, networkMismatch, verification, provenanceRe
           disabled={isVerifying}
           onChange={(event) => {
             const f = event.target.files?.[0] ?? null
+            selectionRevisionRef.current.invalidate()
             void verifyEvidence(f, wallet || undefined)
             // allow re-selecting the same file
             event.target.value = ''
@@ -607,6 +710,34 @@ export function VerifyView({ wallet, networkMismatch, verification, provenanceRe
           </section>
         ) : null}
 
+        {trustExplanation ? (
+          <section
+            className={`trust-explanation trust-explanation--${trustExplanation.severity}`}
+            aria-labelledby="trust-explanation-heading"
+            data-testid="issuer-trust-explanation"
+            data-trust-code={trustExplanation.code}
+            data-severity={trustExplanation.severity}
+          >
+            <div className="trust-explanation__header">
+              {trustExplanation.severity === 'positive' ? (
+                <ShieldCheck size={14} aria-hidden="true" />
+              ) : trustExplanation.severity === 'critical' ? (
+                <ShieldAlert size={14} aria-hidden="true" />
+              ) : trustExplanation.severity === 'caution' ? (
+                <ShieldQuestion size={14} aria-hidden="true" />
+              ) : (
+                <Info size={14} aria-hidden="true" />
+              )}
+              <h3 id="trust-explanation-heading" className="trust-explanation__heading">
+                {trustExplanation.heading}
+              </h3>
+              <code className="trust-explanation__code">{trustExplanation.code}</code>
+            </div>
+            <p className="trust-explanation__body">{trustExplanation.explanation}</p>
+            <p className="trust-explanation__distinction">{trustExplanation.signatureDistinction}</p>
+          </section>
+        ) : null}
+
         <VerificationTimeline
           status={status}
           verifyHash={verifyHash}
@@ -614,6 +745,13 @@ export function VerifyView({ wallet, networkMismatch, verification, provenanceRe
           chainProof={chainProof}
           errorCode={errorCode}
           offline={offline}
+        />
+
+        <VerificationResultTabs
+          identity={statementIdentity}
+          status={status}
+          offline={offline}
+          chainProof={chainProof}
         />
 
         {/* Action row — reachable on mobile, adequate touch targets */}
@@ -682,6 +820,8 @@ export function VerifyView({ wallet, networkMismatch, verification, provenanceRe
         ) : (
           <ShareVerificationLink input={shareLinkInput} />
         )}
+
+        <VerificationDetailExplorer details={verificationDetails} />
 
         {exportPreview ? (
           <section className="export-preview-panel" aria-label="Verification export preview">

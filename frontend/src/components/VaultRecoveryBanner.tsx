@@ -1,4 +1,4 @@
-import React, { useState } from 'react'
+import { useState } from 'react'
 import { AlertTriangle, RefreshCw, Save, Trash2 } from 'lucide-react'
 import type { PreservedActiveWork, RecoveryAction, StaleReason } from '../credentialVault'
 

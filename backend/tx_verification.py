@@ -3,10 +3,7 @@
 from __future__ import annotations
 import base64
 import re
-from dataclasses import dataclass
-
-# Scientific notation such as ``1e5`` or ``2E+3`` is rejected as a proof id.
-_EXPONENT_RE = re.compile(r"^[+-]?\d+(?:\.\d+)?[eE][+-]?\d+$")
+from dataclasses import dataclass, field
 from typing import Any
 
 @dataclass
@@ -18,8 +15,20 @@ class TxVerificationResult:
     confirmations: int | None = None
     successful: bool | None = None
     source: str | None = None
+    # Freshness/coverage metadata so read views can distinguish a stale
+    # index from an invalid on-chain proof.
+    last_trusted_ledger: int | None = None
+    known_gaps: list[tuple[int, int]] = field(default_factory=list)
+    index_stale: bool = False
     registered_statement: dict[str, Any] | None = None
     registered_intent_digest: str | None = None
+
+
+class NetworkMismatchError(ValueError):
+    """Raised when a transaction belongs to a different Stellar network."""
+
+
+_EXPONENT_RE = re.compile(r"^[+-]?(?:\d+\.?\d*|\.\d+)[eE][+-]?\d+$")
 
 
 def _extract_registered_intent(data: dict[str, Any]) -> tuple[dict[str, Any] | None, str | None]:
@@ -225,6 +234,24 @@ def _latest_ledger(rpc_url: str, timeout: float = 10.0) -> int | None:
     if status == 200 and data:
         return int(data.get("last_ledger", 0)) or None
     return None
+
+
+def _check_network_binding(data: dict, expected_passphrase: str | None) -> None:
+    """Fail closed with a specific reason when the tx is bound to another network.
+
+    Wrong-network evidence is kept distinct from malformed proof data: a
+    mismatched passphrase raises NetworkMismatchError, while a missing or
+    non-string passphrase is treated as malformed and raises ValueError.
+    """
+    if expected_passphrase is None:
+        return
+    actual = data.get("network_passphrase")
+    if not isinstance(actual, str) or not actual:
+        raise ValueError("malformed_network_passphrase")
+    if actual != expected_passphrase:
+        raise NetworkMismatchError(
+            f"{NETWORK_MISMATCH_REASON}: expected={expected_passphrase!r} actual={actual!r}"
+        )
 
 
 def index_freshness(

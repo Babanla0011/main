@@ -86,7 +86,6 @@ export {
   runCompareTrustPolicy,
   PolicyParseError,
 } from './compare-trust-policy.js'
-
 export type {
   TrustPolicy,
   ReceiptDecision,
@@ -96,14 +95,19 @@ export type {
   TrustPolicyComparisonReport,
   RunCompareTrustPolicyIo,
 } from './compare-trust-policy.js'
-
 export {
   checkCompatibility,
   formatCompatReport,
   runCheckCompat,
   COMPAT_EXIT_CODES,
 } from './compat.js'
-
+export type {
+  CompatConfig,
+  CompatCheckItem,
+  CompatReport,
+  CompatStatus,
+  RunCheckCompatIo,
+} from './compat.js'
 export {
   compareReceipts,
   formatComparisonResult,

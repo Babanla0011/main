@@ -80,16 +80,6 @@ cargo test
 cargo build --target wasm32v1-none --release
 ```
 
-## Schema Lifecycle
-
-Schemas are registered by the admin via `add_schema(admin, schema_hash, issuer_namespace, version, attribute_count)`. Each registration produces a `SchemaRecord` with `active = true`. The lifecycle is deliberately reversible so a schema deprecated by mistake can be restored without requiring a new hash:
-
-1. **Register** — `add_schema` stores the schema as active. Duplicate hashes are rejected.
-2. **Deprecate** — `deprecate_schema(admin, schema_hash)` clears `active` and emits a `deprecate` event. Deprecated schemas cannot be used for selective disclosure.
-3. **Reactivate** — `reactivate_schema(admin, schema_hash)` sets `active = true` again and emits a `reactivated` event. The schema verifies again via `verify_selective_disclosure`.
-
-Both deprecate and reactivate require the admin and reject unknown schema hashes. Reactivate also rejects schemas that are already active, so a successful reactivation always corresponds to a prior deprecation. Schema versioning and migration are out of scope; the hash is the stable identity of a schema.
-
 ## Contract Version
 
 The registry exposes the crate release version on-chain via:
@@ -110,14 +100,15 @@ so it is safe to call from any client or monitoring probe.
 ## Contract Wasm Size Budget
 
 Issue #346 adds a fail-closed size budget for the deployed registry artifact
-``artifact``harpocrates_registry.wasm``` so supply-chain accidents (an unintended
+`harpocrates_registry.wasm` so supply-chain accidents (an unintended
 dependency, a disabled optimization, a truncated artifact) fail CI before
 they can be deployed.
 
 - Constants live in `contracts/harpocrates-registry/src/wasm_budget.rs`:
-  ``MAX_WASM_SIZE_BYTES = 128_000`` (just under Soroban's 128 KiB upload cap),
-  ``MIN_WASM_SIZE_BYTES = 10_000``,
-  ``WASM_SIZE_REGRESSION_BAND_PCT = 15``, plus a typed ``WasmBudgetError`` contract (`ArtifactTooLarge`, `ArtifactTooSmall`, `MissingArtifact`).
+  `MAX_WASM_SIZE_BYTES = 128_000` (just under Soroban's 128 KiB upload cap),
+  `MIN_WASM_SIZE_BYTES = 10_000`,
+  `WASM_SIZE_REGRESSION_BAND_PCT = 15`, plus a typed `WasmBudgetError`
+  contract (`ArtifactTooLarge`, `ArtifactTooSmall`, `MissingArtifact`).
 - The budget manifest is `devx/wasm_size_budget.json`; the fail-closed gate
   is `devx/wasm_size_budget.py` and runs in the Contracts CI workflow after
   `stellar contract build`.
@@ -137,7 +128,7 @@ cd contracts/contracts/harpocrates-registry
 make wasm-budget
 ```
 
-The module is host-side only (`[#cfg(not(target_arch = "wasm32"))]`), so the
+The module is host-side only (`#[config(not(target_arch = "wasm32"))]`), so the
 deployed artifact stays byte-identical to the pre-budget build, and no
 exported contract function, storage key, or event schema changes. The
 recorded baseline also pins the artifact's SHA-256 digest as an audit trail
@@ -150,8 +141,8 @@ Issue #345 adds focused property tests for identity-tier invariants in
 `contracts/harpocrates-registry/src/test_identity_tier_properties.r`.
 
 The harness uses a deterministic LCG over reproducible seeds to generate
-registration sequences across Silent Witness (tier 1), Consistent Source (tier 2),
-and Public Seal (tier 3). After every step it checks:
+registration sequences across Silent Witness (tier 1), Consistent Source
+(tier 2), and Public Seal (tier 3). After every step it checks:
 
 - tier-shaped privacy fields (no source/issuer on tier 1; nullifier only on tier 1)
 - global uniqueness of `proof_id` and `video_hash` across tiers
@@ -175,11 +166,12 @@ storage keys, or on-chain migration behavior.
 ## Registry State-Machine Fuzzing
 
 Issue #93 adds deterministic state-machine fuzzing for the registry contract in
-`contracts/harpocrates-registry/src/test_state_machine.rs`. The harness drives the
-real Soroban contract boundary with bounded authorized and adversarial command streams, including duplicate proof/video/nullifier attempts, wrong
+`contracts/harpocrates-registry/src/test_state_machine.r`. The harness drives
+the real Soroban contract boundary with bounded authorized and adversarial
+command streams, including duplicate proof/video/nullifier attempts, wrong
 admins, revoked and unknown issuers, invalid and oversized public inputs,
 missing verifier/revocation-root cases, replayed non-revocation nullifiers,
-admin-transfer replacement/cancellation, TT\ expiry, and client-side cancelled,
+admin-transfer replacement/cancellation, TTL expiry, and client-side cancelled,
 timed-out, or partial operations that must not reach contract storage.
 
 The oracle is an explicit model of registry storage and status semantics. After
@@ -272,19 +264,16 @@ Production observers continue to rely on existing typed events:
 ```text
 ["proof", "reg", proof_id]        => video_hash, tier, status
 ["proof", "revoke", proof_id]     => status
-["issuer", "add", issuer]        => metadata_hash
-["issuer", "revoke", issuer]     => {}
-["verif", "set", verifier]      => {}
+["issuer", "add", issuer]         => metadata_hash
+["issuer", "revoke", issuer]      => {}
+["verif", "set", verifier]        => {}
 ["credroot", "add", root]       => metadata_hash, issued_at
-["credroot", "revoke", root]   => {}
-["admin", "propose", pending] => current_admin
-["admin", "cancel", pending]  => current_admin
-["admin", "accept", new_admin] => previous_admin
-["revroot", "set", root]      => {}
-["nonrev", "check", root]     => nullifier, revocation_root
-["schema", "add", schema_hash]     => issuer_namespace, version, attribute_count
-["schema", "deprec", schema_hash]  => {}
-["schema", "react", schema_hash]  => {}
+["credroot", "revoke", root]    => {}
+["admin", "propose", pending]     => current_admin
+["admin", "cancel", pending]      => current_admin
+["admin", "accept", new_admin]     => previous_admin
+["revroot", "set", root]          => {}
+["nonrev", "check", root]        => nullifier, revocation_root
 ```
 
 Failures are observable as deterministic transaction reverts with typed
@@ -320,12 +309,15 @@ get_storage_schema_version
 upgrade_storage
 propose_admin
 propose_admin_with_expiry
+propose_admin_with_revision
 cancel_admin_transfer
 accept_admin
 accept_admin_with_revision
 get_admin
 get_pending_admin
 get_role_invitation
+get_role_revision
+get_authority_revision
 get_schema_version
 is_admin
 is_issuer
@@ -354,7 +346,6 @@ finalize_issuer_rotation
 get_issuer_rotation
 is_issuer_verifiable
 get_role_revocation_readiness
-get_institutional_role_revocation_readiness
 set_revocation_root
 get_revocation_root
 check_non_revocation
@@ -363,12 +354,11 @@ get_proof_status_details
 get_proof_history
 get_proof_history_at
 get_proof_history_count
-get_institutional_authority_history
 get_authority_history
 get_approver_authority_history
 get_authority_history_at
 get_authority_history_count
-get_approver_authority_history_count
+get_approver_history_count
 open_dispute
 respond_dispute
 resolve_dispute
@@ -385,11 +375,6 @@ pause
 unpause
 is_paused
 get_pause_state
-add_schema
-get_schema
-deprecate_schema
-reactivate_schema
-verify_selective_disclosure
 version
 ```
 
@@ -408,14 +393,13 @@ The rotation state is persisted and can be inspected via `get_verifier_state`.
 ```powershell
 ./scripts/schedule-verifier-rotation.ps1 -ContractId YOUR_REGISTRY -Admin harpocrates-admin -Verifier YOUR_NEW_VERIFIER -ActivationLedger 1000 -OverlapWindow 100 -RollbackWindow 200
 ./scripts/activate-verifier-rotation.ps1 -ContractId YOUR_REGISTRY -Admin harpocrates-admin
-/scripts/rollback-verifier-rotation.ps1 -ContractId YOUR_REGISTRY -Admin harpocrates-admin
+./scripts/rollback-verifier-rotation.ps1 -ContractId YOUR_REGISTRY -Admin harpocrates-admin
 ```
 
 ### Rollback and troubleshooting
 
 - Activation is rejected before the configured activation ledger.
 - Rollback is rejected once the rollback window closes.
-- Rotation state is auditable through `get_verifier_state`.
 - If the pending verifier fails validation or causes operational issues, revert to the previous verifier within the rollback window.
 - If you need to reconfigure the verifier after the rotation completes, call `set_verifier` again to reset the rotation state and install a fresh verifier.
 
@@ -425,8 +409,18 @@ Admin control uses a two-step transfer:
 
 1. The current admin calls `propose_admin` (no expiry) or
    `propose_admin_with_expiry` (bounded by `MAX_ROLE_INVITATION_TTL_SECS`),
-   which creates or replaces the pending admin proposal.
-2. The pending admin calls `accept_admin` before expiry to complete the transfer.
+   which queues the pending admin nominee for the current authority revision.
+   If the same nominee already holds the active invitation, it is preserved
+   without side effects (its expiry is unchanged). If a different nominee holds
+   an active invitation for the same revision, the call is rejected with
+   `RoleConflict` (`#93`); the admin must call `cancel_admin_transfer` first to
+   replace it. An expired invitation can be replaced directly. Callers may use
+   `propose_admin_with_revision` to pass an expected authority revision.
+2. The pending admin calls `accept_admin` (or `accept_admin_with_revision`)
+   before expiry to complete the transfer. The contract verifies that the queued
+   proposal matches the current authority revision before accepting intent;
+   acceptance advances the monotonic authority revision (`get_role_revision`,
+   aliased as `get_authority_revision`).
 
 Callers can inspect the invitation's lifecycle state (`Nonexistent`, `Active`,
 or `Expired`) and `expires_at` timestamp via `get_role_invitation` without
@@ -452,7 +446,7 @@ Registry administration and Tier 3 issuance are disjoint roles. The admin can
 manage protocol state, credential roots, verifiers, proofs, and the issuer
 allowlist, but an active admin address cannot be granted issuer authority.
 An active issuer cannot be proposed or accepted as admin. Both rejected paths
-return the stable, privacy-safe `RoleConflict` contract error (`#90`); no media,
+return the stable, privacy-safe `RoleConflict` contract error (`#93`); no media,
 metadata, witness, proof, or key material is included.
 
 `is_admin(address)` and `is_issuer(address)` expose the effective role without
@@ -491,7 +485,6 @@ Before revoking an institutional key (e.g. Tier 3 Public Seal issuer or council 
 get_role_revocation_readiness(role_address)
 ```
 
-(Also available under the alias `get_institutional_role_revocation_readiness`).
 
 The call returns a `RoleRevocationReadinessReport` containing:
 - `role`: Evaluated account address.
@@ -705,12 +698,11 @@ The registry maintains an append-only, privacy-preserving audit trail of institu
 ### Query Interface
 
 ```text
-get_institutional_authority_history(offset: u32, limit: u32) -> AuthorityHistoryPage
 get_authority_history(offset: u32, limit: u32) -> AuthorityHistoryPage
 get_approver_authority_history(approver: Address, offset: u32, limit: u32) -> AuthorityHistoryPage
 get_authority_history_at(reference: u32) -> Option<AuthorityHistoryEntry>
 get_authority_history_count() -> u32
-get_approver_authority_history_count(approver: Address) -> u32
+get_approver_history_count(approver: Address) -> u32
 ```
 
 `AuthorityHistoryEntry` fields:

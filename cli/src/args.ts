@@ -11,9 +11,9 @@ export type Command =
   | 'c2pa'
   | 'verify-lineage'
   | 'verify-bundle'
-  | 'compare-trust-policy'
   | 'register'
-  | 'version' main
+  | 'version'
+  | 'compare-trust-policy'
   | 'help'
 
 export interface ParsedArgs {
@@ -136,6 +136,12 @@ const COMMAND_OPTIONS: Record<Exclude<Command, 'help'>, OptionSet> = {
     output: alias('o'),
     debug: toggle,
   },
+  'verify-bundle': {
+    bundle: alias('b'),
+    network: text,
+    output: alias('o'),
+    debug: toggle,
+  },
   register: {
     kind: text,
     'contract-id': text,
@@ -158,6 +164,7 @@ const COMMAND_OPTIONS: Record<Exclude<Command, 'help'>, OptionSet> = {
     output: alias('o'),
     debug: toggle,
   },
+  version: {},
   'compare-trust-policy': {
     'policy-a': text,
     policyA: text,
@@ -167,7 +174,6 @@ const COMMAND_OPTIONS: Record<Exclude<Command, 'help'>, OptionSet> = {
     output: alias('o'),
     debug: toggle,
   },
-  version: {},
 }
 
 // Environment variable defaults for flags that are otherwise required on every call.
@@ -198,6 +204,10 @@ const ENV_DEFAULTS: Partial<Record<Exclude<Command, 'help'>, { keys: string[]; e
     env: '',
   },
   'verify-lineage': {
+    keys: [],
+    env: '',
+  },
+  'verify-bundle': {
     keys: [],
     env: '',
   },
