@@ -23,6 +23,7 @@ import {
   type TrustDimensionState,
   type VerificationContextIdentity,
 } from '../services/verificationFlow'
+import { createVerificationRevisionGuard } from '../services/verificationFlow'
 
 const CONTRACT_ID = import.meta.env.VITE_HARPOCRATES_REGISTRY_ID ?? ''
 const MAX_MANIFEST_SIZE_BYTES = 64 * 1024 // 64 KB cap
@@ -80,6 +81,7 @@ export function VerifyView({ wallet, networkMismatch, verification, provenanceRe
 
   const inputRef = useRef<HTMLInputElement | null>(null)
   const manifestInputRef = useRef<HTMLInputElement | null>(null)
+  const selectionRevisionRef = useRef(createVerificationRevisionGuard())
   const [videoHashInput, setVideoHashInput] = useState('')
   const [proofIdInput, setProofIdInput] = useState('')
   const [manifestError, setManifestError] = useState<string | null>(null)
@@ -92,12 +94,16 @@ export function VerifyView({ wallet, networkMismatch, verification, provenanceRe
   }, [verifyHash, videoHashInput])
 
   const handleManifestFile = async (file: File) => {
+    const revision = selectionRevisionRef.current.next()
     if (file.size > MAX_MANIFEST_SIZE_BYTES) {
       setManifestError(`Manifest file exceeds the 64 KB size limit (${(file.size / 1024).toFixed(1)} KB).`)
       return
     }
 
     const manifest = await tryParseManifest(file)
+    if (!selectionRevisionRef.current.isCurrent(revision)) {
+      return
+    }
     if (!manifest) {
       setManifestError('Invalid or malformed proof manifest JSON.')
       return
@@ -127,6 +133,7 @@ export function VerifyView({ wallet, networkMismatch, verification, provenanceRe
     const vHash = videoHashInput.trim()
     const pId = proofIdInput.trim()
     if (!vHash) return
+    selectionRevisionRef.current.invalidate()
     setManifestError(null)
     if (typeof loadSharedVerification === 'function') {
       void loadSharedVerification({
@@ -332,6 +339,7 @@ export function VerifyView({ wallet, networkMismatch, verification, provenanceRe
               if (f.name.endsWith('.json') || f.type === 'application/json') {
                 void handleManifestFile(f)
               } else {
+                selectionRevisionRef.current.invalidate()
                 void verifyEvidence(f, wallet || undefined)
               }
             }
@@ -355,6 +363,7 @@ export function VerifyView({ wallet, networkMismatch, verification, provenanceRe
             disabled={isVerifying}
             onChange={(event) => {
               const f = event.target.files?.[0] ?? null
+              selectionRevisionRef.current.invalidate()
               void verifyEvidence(f, wallet || undefined)
               // allow re-selecting the same file
               event.target.value = ''
@@ -427,6 +436,7 @@ export function VerifyView({ wallet, networkMismatch, verification, provenanceRe
               name="videoHash"
               value={videoHashInput}
               onChange={(e) => {
+                selectionRevisionRef.current.invalidate()
                 setVideoHashInput(e.target.value)
                 setManifestError(null)
               }}
@@ -443,6 +453,7 @@ export function VerifyView({ wallet, networkMismatch, verification, provenanceRe
               name="proofId"
               value={proofIdInput}
               onChange={(e) => {
+                selectionRevisionRef.current.invalidate()
                 setProofIdInput(e.target.value)
                 setManifestError(null)
               }}
@@ -570,7 +581,10 @@ export function VerifyView({ wallet, networkMismatch, verification, provenanceRe
             <button
               type="button"
               className="hero-secondary verify-action-btn"
-              onClick={cancel}
+              onClick={() => {
+                selectionRevisionRef.current.invalidate()
+                cancel()
+              }}
               aria-label="Cancel verification"
             >
               Cancel
@@ -592,6 +606,7 @@ export function VerifyView({ wallet, networkMismatch, verification, provenanceRe
               type="button"
               className="hero-secondary verify-action-btn"
               onClick={() => {
+                selectionRevisionRef.current.invalidate()
                 setVideoHashInput('')
                 setProofIdInput('')
                 setManifestError(null)

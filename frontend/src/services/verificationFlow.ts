@@ -118,6 +118,8 @@ export type VerificationResult = {
   chainObservations: ChainObservation[]
   trustReasons: TrustReason[]
   details: VerificationDetails
+  /** Request revision supplied by the caller, when revision-bound. */
+  revision?: number
 }
 
 export type VerificationStatementIdentity = {
@@ -564,6 +566,8 @@ export type VerificationFlowOptions = {
   metadataHash?: string
   proofId?: string
   tier?: string
+  /** Optional monotonic request revision bound to the returned result. */
+  revision?: number
 }
 
 function formatProofExpiry(expiresAt: number | null | undefined): string {
@@ -914,6 +918,47 @@ export function buildVerificationDetails({
 }
 
 /**
+ * Tracks monotonically increasing verification request revisions so late
+ * asynchronous results from cancelled or superseded selections can be ignored.
+ */
+export type VerificationRevisionGuard = {
+  /** Advance to a new active revision and return its identifier. */
+  next: () => number
+  /** Invalidate any in-flight revision (e.g. on cancel or clear) and return the new revision. */
+  invalidate: () => number
+  /** Return the current revision identifier. */
+  current: () => number
+  /** True only when `revision` is still the active revision. */
+  isCurrent: (revision: number) => boolean
+}
+
+export function createVerificationRevisionGuard(): VerificationRevisionGuard {
+  let activeRevision = 0
+  return {
+    next() {
+      activeRevision += 1
+      return activeRevision
+    },
+    invalidate() {
+      activeRevision += 1
+      return activeRevision
+    },
+    current() {
+      return activeRevision
+    },
+    isCurrent(revision: number) {
+      return revision > 0 && revision === activeRevision
+    },
+  }
+}
+
+function throwIfAborted(signal?: AbortSignal): void {
+  if (signal?.aborted) {
+    throw new DOMException('Aborted', 'AbortError')
+  }
+}
+
+/**
  * Run the verification flow for an already-computed video hash.
  *
  * The hash is validated before any network call is made so a malformed value
@@ -923,9 +968,12 @@ export async function runVerificationFlow(
   videoHash: string,
   options: VerificationFlowOptions = {},
 ): Promise<VerificationResult> {
+  throwIfAborted(options.signal)
   const safeHash = assertValidVideoHash(videoHash)
 
   const events = await fetchProofEventsByVideo(safeHash, options.signal)
+  throwIfAborted(options.signal)
+
   const onChain = await getOnChainProof(safeHash, options.sourceAddress)
   const hasHarpocratesMetadata = events.length > 0
 
@@ -938,8 +986,9 @@ export async function runVerificationFlow(
     metadataHash: options.metadataHash,
     tier: options.tier,
   })
+  throwIfAborted(options.signal)
 
-  return {
+  const result: VerificationResult = {
     videoHash: safeHash,
     hasHarpocratesMetadata,
     events,
@@ -956,6 +1005,10 @@ export async function runVerificationFlow(
     trustReasons: details.trustReasons,
     details,
   }
+  if (options.revision !== undefined) {
+    result.revision = options.revision
+  }
+  return result
 }
 
 /**
@@ -967,9 +1020,11 @@ export async function verifyUploadedVideo(
   videoHash: string,
   options: VerificationFlowOptions = {},
 ): Promise<VerificationResult> {
+  throwIfAborted(options.signal)
   // Validate before hitting the network at all.
   const safeHash = assertValidVideoHash(videoHash)
   const extract = await extractMetadata(file, options.signal)
+  throwIfAborted(options.signal)
   const result = await runVerificationFlow(safeHash, options)
   const hasHarpocratesMetadata = extract.hasHarpocratesMetadata
   const details = buildVerificationDetails({
