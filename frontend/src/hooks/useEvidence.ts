@@ -127,6 +127,8 @@ export type EvidenceReviewSnapshot = {
   videoHash: string
   metadataHash: string
   sourceHash: string
+  /** Grantor the proof is registered on behalf of (delegated Tier 2/3 only), or null for direct registration. */
+  grantor: string | null
 }
 
 /**
@@ -139,6 +141,7 @@ export async function computeStatementDigest(input: {
   metadataHash: string
   proofId: string
   networkPassphrase: string
+  grantor?: string | null
 }): Promise<string> {
   const { sha256 } = await import('../utils')
   const canonical = JSON.stringify({
@@ -148,6 +151,8 @@ export async function computeStatementDigest(input: {
     metadataHash: input.metadataHash,
     proofId: input.proofId,
     network: input.networkPassphrase,
+    // Only bound when delegated, so direct-registration digests are unchanged.
+    ...(input.grantor ? { grantor: input.grantor } : {}),
   })
   return sha256(canonical)
 }
@@ -193,13 +198,14 @@ export type UseEvidenceReturn = {
   review: EvidenceReviewSnapshot | null
   /** Privacy-safe reason explaining why a previously opened review was invalidated. */
   reviewInvalidatedReason: string | null
-  openReview: () => Promise<void>
+  /** Open the pre-registration review; pass the grantor for delegated registration. */
+  openReview: (grantor?: string) => Promise<void>
   closeReview: () => void
   handleEvidence: (nextFile: File | null) => Promise<void>
   retryUpload: () => Promise<void>
   /** Retry evidence processing tied to the reviewed file identity. */
   retryEvidence: () => Promise<void>
-  registerProof: (wallet: string) => Promise<void>
+  registerProof: (wallet: string, grantor?: string) => Promise<void>
   /** Re-validate the wallet network and selected evidence intent before allowing registration to resume. */
   revalidateNetworkMismatch: (wallet: string) => Promise<boolean>
   cancelEvidence: () => void
@@ -235,7 +241,16 @@ type ReviewFingerprint = {
   tier: IdentityTier
   credentialSeed: string
   nullifierSeed: string
+  grantor: string | null
 }
+
+function normalizeGrantor(grantor?: string): string | null {
+  const trimmed = grantor?.trim()
+  return trimmed ? trimmed : null
+}
+
+const DELEGATION_TIER_MESSAGE =
+  'Delegated registration is only available for Consistent Source and Public Seal proofs.'
 
 export function useEvidence(): UseEvidenceReturn {
   const [selectedTier, setSelectedTierState] = useState<IdentityTier>('silent')
@@ -406,8 +421,13 @@ export function useEvidence(): UseEvidenceReturn {
     )
   }
 
-  async function openReview() {
+  async function openReview(grantorInput?: string) {
     if (!proof || isCancellable) return
+    const grantor = normalizeGrantor(grantorInput)
+    if (grantor && selectedTier === 'silent') {
+      setMessage(DELEGATION_TIER_MESSAGE)
+      return
+    }
     const reviewSeq = ++reviewSeqRef.current
     const fingerprint: ReviewFingerprint = {
       file,
@@ -415,6 +435,7 @@ export function useEvidence(): UseEvidenceReturn {
       tier: selectedTier,
       credentialSeed,
       nullifierSeed,
+      grantor,
     }
     const { CONTRACT_NETWORK_PASSPHRASE } = await import('../stellar')
     const { networkName } = await import('../networkGuard')
@@ -424,6 +445,7 @@ export function useEvidence(): UseEvidenceReturn {
       metadataHash: proof.metadataHash,
       proofId: proof.proofId,
       networkPassphrase: CONTRACT_NETWORK_PASSPHRASE,
+      grantor,
     })
     if (reviewSeqRef.current !== reviewSeq) return
     const snapshot: EvidenceReviewSnapshot = {
@@ -437,6 +459,7 @@ export function useEvidence(): UseEvidenceReturn {
       videoHash: proof.videoHash,
       metadataHash: proof.metadataHash,
       sourceHash: proof.sourceHash,
+      grantor,
     }
     reviewRef.current = snapshot
     reviewFingerprintRef.current = fingerprint
@@ -736,7 +759,7 @@ export function useEvidence(): UseEvidenceReturn {
     await handleEvidence(reviewed.file)
   }
 
-  async function registerProof(wallet: string) {
+  async function registerProof(wallet: string, grantor?: string) {
     if (!proof) return
 
     const activeReview = reviewRef.current
@@ -748,12 +771,13 @@ export function useEvidence(): UseEvidenceReturn {
       fingerprint.proofId === proof.proofId &&
       fingerprint.tier === selectedTier &&
       fingerprint.credentialSeed === credentialSeed &&
-      fingerprint.nullifierSeed === nullifierSeed
+      fingerprint.nullifierSeed === nullifierSeed &&
+      fingerprint.grantor === normalizeGrantor(grantor)
 
     if (!reviewMatchesCurrentState) {
       if (activeReview !== null) {
         invalidateReview(
-          'Review invalidated because the source file or proof parameters changed. Review again before registering.',
+          'Review invalidated because the source file, proof parameters or delegation grantor changed. Review again before registering.',
         )
       } else {
         setMessage(
@@ -825,7 +849,14 @@ export function useEvidence(): UseEvidenceReturn {
       return
     }
 
-    const registrationKey = `${proof.proofId}:${wallet}`
+    const effectiveGrantor = normalizeGrantor(grantor) ?? undefined
+    if (effectiveGrantor && selectedTier === 'silent') {
+      setMessage(DELEGATION_TIER_MESSAGE)
+      return
+    }
+    const registrationKey = effectiveGrantor
+      ? `${proof.proofId}:${wallet}:${effectiveGrantor}`
+      : `${proof.proofId}:${wallet}`
     if (completedRegistrationRef.current === registrationKey) {
       setMessage('This proof has already been submitted by this wallet.')
       return
@@ -883,6 +914,7 @@ export function useEvidence(): UseEvidenceReturn {
         videoHash: proofForRegistration.videoHash,
         metadataHash: proofForRegistration.metadataHash,
         proofId: proofForRegistration.proofId,
+        grantor: effectiveGrantor,
         silentWitness: proofForRegistration.silentWitness
           ? {
               publicInputs: proofForRegistration.silentWitness.publicInputs,

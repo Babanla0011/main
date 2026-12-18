@@ -180,7 +180,7 @@ describe('StudioView – file replacement clears stale verification badges', () 
     expect(screen.queryByTestId('studio-evidence-change-notice')).not.toBeInTheDocument()
 
     // Replace the Studio evidence file.
-    const studioFileInput = container.querySelector('.dropzone input[type="file"]') as HTMLInputElement
+    const studioFileInput = container.querySelector('#studio-evidence-input') as HTMLInputElement
     const replacementFile = new File(['second'], 'replacement-clip.mp4', { type: 'video/mp4' })
     fireEvent.change(studioFileInput, { target: { files: [replacementFile] } })
 
@@ -231,7 +231,7 @@ describe('StudioView – file replacement clears stale verification badges', () 
       />,
     )
 
-    const studioFileInput = container.querySelector('.dropzone input[type="file"]') as HTMLInputElement
+    const studioFileInput = container.querySelector('#studio-evidence-input') as HTMLInputElement
     fireEvent.change(studioFileInput, { target: { files: [] } })
 
     expect(clear).not.toHaveBeenCalled()
@@ -304,7 +304,7 @@ describe('StudioView – file replacement clears stale verification badges', () 
       />,
     )
 
-    const studioFileInput = container.querySelector('.dropzone input[type="file"]') as HTMLInputElement
+    const studioFileInput = container.querySelector('#studio-evidence-input') as HTMLInputElement
     fireEvent.change(studioFileInput, {
       target: { files: [new File(['second'], 'replacement-clip.mp4', { type: 'video/mp4' })] },
     })

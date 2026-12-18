@@ -362,7 +362,7 @@ class TestRegisterRouteQuarantine:
     def test_409_response_contains_only_conflict_field_name(self):
         import app as app_module
 
-        client = app_module.app.test_client()
+        client = app_module.create_app().test_client()  # fresh limiter store per test
 
         with patch("app.upsert_register_event") as mock_upsert:
             mock_upsert.side_effect = ConflictError(
@@ -397,7 +397,7 @@ class TestRegisterRouteQuarantine:
     def test_409_response_does_not_include_existing_or_incoming_values(self):
         import app as app_module
 
-        client = app_module.app.test_client()
+        client = app_module.create_app().test_client()  # fresh limiter store per test
 
         secret_existing = "se" * 32
         secret_incoming = "si" * 32
@@ -429,7 +429,7 @@ class TestRegisterRouteQuarantine:
     def test_quarantine_record_stored_on_conflict(self):
         import app as app_module
 
-        client = app_module.app.test_client()
+        client = app_module.create_app().test_client()  # fresh limiter store per test
 
         with patch("app.upsert_register_event") as mock_upsert, \
              patch("app.record_registration_conflict") as mock_quarantine:
@@ -459,7 +459,7 @@ class TestRegisterRouteQuarantine:
         """If the quarantine call itself throws, the 409 must still be returned."""
         import app as app_module
 
-        client = app_module.app.test_client()
+        client = app_module.create_app().test_client()  # fresh limiter store per test
 
         with patch("app.upsert_register_event") as mock_upsert, \
              patch("app.record_registration_conflict", side_effect=RuntimeError("quarantine down")):

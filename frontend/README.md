@@ -304,3 +304,17 @@ pre-registration review step (`openReview` / `EvidenceReviewSnapshot` in
 - Enforces fail-closed registration in `registerProof`: submission is blocked
   unless a valid review snapshot matching the current file and proof parameters
   is active.
+- Delegated Tier 2/3 registration (optional grantor address) also goes through
+  this review: the snapshot records the grantor, the statement digest binds it,
+  and `registerProof(wallet, grantor)` is refused unless the grantor matches the
+  open review. The confirm button stays disabled until the on-chain delegation
+  (`isDelegationActive` / `getDelegation`) is active for the tier's scope.
+
+## Verification Export Preview
+
+`src/views/VerifyView.tsx` provides an **Export Preview** for completed verification results, backed by `buildVerificationExportPreview` and `serializeVerificationExportPreview` in `src/services/verificationFlow.ts`.
+
+- **Included fields**: canonical, privacy-safe summary fields (`videoHash`, `proofId`, `metadataHash`, `mode`, `status`, `summary`, `errorCode`, `chainStatus`, `tier`, `eventCount`, `contractId`, `network`).
+- **Freshness**: captures `capturedAt`, `chainRecordCreatedAt`, `latestEventAt`, and freshness `state` (`fresh`, `stale`, or `unverified`).
+- **Unresolved checks**: explicitly lists any checks that were not resolved (for example offline mode, missing on-chain record, revoked/expired status, missing backend events, or missing identifiers).
+- **No silent refresh**: opening the preview freezes the reviewed snapshot (`trustContextRefreshedOnExport: false`), and downloading or copying JSON exports that exact snapshot without re-querying the backend or Soroban registry.

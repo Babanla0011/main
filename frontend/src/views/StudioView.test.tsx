@@ -574,7 +574,7 @@ describe('StudioView – evidence processing review', () => {
     expect(region).toHaveTextContent('Test SDF Network ; September 2015')
 
     await user.click(screen.getByRole('button', { name: /confirm & register proof/i }))
-    expect(registerProof).toHaveBeenCalledWith('GSOURCEGAUTH')
+    expect(registerProof).toHaveBeenCalledWith('GSOURCEGAUTH', undefined)
 
     await user.click(screen.getByRole('button', { name: 'Back' }))
     expect(closeReview).toHaveBeenCalledTimes(1)
