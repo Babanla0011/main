@@ -489,6 +489,7 @@ def create_app() -> Flask:
         base_dir=resolve_temp_dir(getattr(config, "upload_temp_dir", None)) or tempfile.gettempdir(),
         default_chunk_size=getattr(config, "upload_chunk_bytes", None),
         default_max_size=getattr(config, "upload_max_bytes", None) if getattr(config, "upload_max_bytes", None) is not None else config.max_video_bytes,
+        session_ttl_seconds=config.upload_session_ttl_seconds,
     )
 
     @app.before_request

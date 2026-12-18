@@ -104,6 +104,8 @@ class AppConfig:
 
     registration_reconcile_state_dir: str = ""
     stellar_network_passphrase: str = ""
+    upload_session_ttl_seconds: int = 3600
+
 
 
 def load_config() -> AppConfig:
@@ -200,6 +202,7 @@ def load_config() -> AppConfig:
         index_rebuild_dry_run_enabled=_bool_env("INDEX_REBUILD_DRY_RUN_ENABLED", False),
         index_rebuild_dry_run_max_events=_int_env("INDEX_REBUILD_DRY_RUN_MAX_EVENTS", 100_000),
         receipt_key_history_max_entries=_int_env("RECEIPT_KEY_HISTORY_MAX_ENTRIES", 100),
+        upload_session_ttl_seconds=_upload_session_ttl_env(),
     )
 
 
@@ -376,4 +379,24 @@ def _blob_gc_enabled_env() -> bool:
         if val is not None:
             return val.strip().lower() in {"1", "true", "yes", "on"}
     return False
+
+
+UPLOAD_SESSION_TTL_SECONDS_DEFAULT = 3600
+
+
+def _upload_session_ttl_env(
+    name: str = "UPLOAD_SESSION_TTL_SECONDS",
+    default: int = UPLOAD_SESSION_TTL_SECONDS_DEFAULT,
+) -> int:
+    """Load UPLOAD_SESSION_TTL_SECONDS (or HARPOCRATES_UPLOAD_SESSION_TTL_SECONDS)."""
+    raw = os.getenv(name) or os.getenv("HARPOCRATES_UPLOAD_SESSION_TTL_SECONDS")
+    if raw is None or not raw.strip():
+        return default
+    try:
+        parsed = int(raw)
+    except ValueError as exc:
+        raise RuntimeError(f"{name} must be an integer") from exc
+    if parsed < 0:
+        raise RuntimeError(f"{name} must be non-negative")
+    return parsed
 

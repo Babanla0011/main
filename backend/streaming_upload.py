@@ -19,7 +19,9 @@ import re
 import secrets
 import shutil
 import tempfile
+import time
 import uuid
+import weakref
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import threading
@@ -35,6 +37,7 @@ from werkzeug.datastructures import FileStorage
 from werkzeug.exceptions import ClientDisconnected, RequestEntityTooLarge
 
 UPLOAD_TERMINATED_PREMATURELY = "UPLOAD_TERMINATED_PREMATURELY"
+GONE = "GONE"  # mirrors errors.GONE
 _DISCONNECT_EXCEPTIONS = (ClientDisconnected, ConnectionError, EOFError)
 
 # ---------------------------------------------------------------------------
@@ -241,6 +244,7 @@ class UploadCancellation:
     cancel_event: threading.Event = field(default_factory=threading.Event)
     admission_ticket_ids: set = field(default_factory=set)
     cleanup_done: bool = False
+    on_cleanup: Optional[Callable[[], None]] = field(default=None, repr=False)
     _active_writers: int = field(default=0, repr=False)
     _lock: threading.RLock = field(default_factory=threading.RLock, repr=False)
 
@@ -277,9 +281,13 @@ class UploadCancellation:
             if admission_ticket_id is not None:
                 self.admission_ticket_ids.add(admission_ticket_id)
             self.mark_receiving()
+        # On-disk marker lets out-of-process retention sweeps see this writer.
+        marker = _create_writer_marker(self.session_dir)
         try:
             yield self
         finally:
+            if marker is not None:
+                marker.unlink(missing_ok=True)
             cleanup = False
             with self._lock:
                 self._active_writers -= 1
@@ -304,6 +312,16 @@ class UploadCancellation:
             self._cleanup()
         return True
 
+    def expire(self) -> bool:
+        """Expire and delete the session unless a writer is active (then skip)."""
+        with self._lock:
+            if self._active_writers > 0:
+                return False
+            self.state = UploadState.CANCELLED
+            self.cancel_event.set()
+        self._cleanup()
+        return True
+
     def check_cancelled(self) -> None:
         if self.cancel_event.is_set() or self.state is UploadState.CANCELLED:
             raise UploadCancelledError()
@@ -314,6 +332,8 @@ class UploadCancellation:
                 return
             self.cleanup_done = True
         shutil.rmtree(self.session_dir, ignore_errors=True)
+        if self.on_cleanup is not None:
+            self.on_cleanup()
 
 
 class UploadSessionRegistry:
@@ -356,9 +376,10 @@ class UploadSessionRegistry:
                 admission_controller.cancel(ticket_id)
         return cancelled
 
-    def remove(self, session_id: str) -> None:
+    def remove(self, session_id: str, session: Optional[UploadCancellation] = None) -> None:
         with self._lock:
-            self._sessions.pop(session_id, None)
+            if session is None or self._sessions.get(session_id) is session:
+                self._sessions.pop(session_id, None)
 
 
 def hash_stream_to_path(
@@ -698,6 +719,11 @@ class UploadCancelledError(UploadSessionError):
         super().__init__(message, code="UPLOAD_CANCELLED", status_code=409)
 
 
+class SessionExpiredError(UploadSessionError):
+    def __init__(self, message: str = "upload session has expired"):
+        super().__init__(message, code=GONE, status_code=410)
+
+
 class ContentHashMismatchError(UploadSessionError):
     def __init__(self, message: str = "content hash verification failed"):
         super().__init__(message, code="CONTENT_HASH_MISMATCH", status_code=422)
@@ -898,20 +924,70 @@ class ResumableUploadSessionStore:
         default_chunk_size: int | None = None,
         default_max_size: int | None = None,
         max_chunks: int = DEFAULT_MAX_SESSION_CHUNKS,
+        session_ttl_seconds: float | None = None,
     ):
         self._base_dir = Path(base_dir)
+        self._session_ttl = resolve_session_ttl(session_ttl_seconds)
         self._base_dir.mkdir(parents=True, exist_ok=True)
         self._master_key = _derive_master_key(master_key)
         self._default_chunk_size = resolve_chunk_bytes(default_chunk_size)
         self._default_max_size = default_max_size
         self._max_chunks = max(1, int(max_chunks))
-        # shortcut: cancelled handles stay until cleanup_session (only commit calls it);
-        # add an expiry sweep if abandoned sessions ever accumulate.
+        # Handles evict themselves once their files are cleaned up (cancel or expiry).
         self._cancellations = UploadSessionRegistry()
+        _LIVE_STORES.add(self)
+
+    @property
+    def base_dir(self) -> Path:
+        return self._base_dir
+
+    @property
+    def session_ttl_seconds(self) -> float:
+        return self._session_ttl
+
+    def _track(self, handle: UploadCancellation) -> UploadCancellation:
+        if handle.on_cleanup is None:
+            handle.on_cleanup = lambda: self._cancellations.remove(handle.id, handle)
+        return handle
 
     def cancellation_handle(self, session_id: str) -> UploadCancellation:
         """Return the in-memory cancellation handle (call only after authenticating)."""
-        return self._cancellations.get_or_create(session_id, self._session_dir(session_id))
+        session_dir = self._session_dir(session_id)
+        if not session_dir.exists():
+            raise SessionNotFoundError()
+        return self._track(self._cancellations.get_or_create(session_id, session_dir))
+
+    def active_handle(self, session_id: str) -> Optional[UploadCancellation]:
+        return self._cancellations.get(session_id)
+
+    def is_expired(self, session: UploadSession, now: float | None = None) -> bool:
+        if self._session_ttl <= 0:
+            return False
+        created = _parse_timestamp(session.created_at)
+        if created is None:
+            try:
+                created = self._manifest_path(session.session_id).stat().st_mtime
+            except OSError:
+                return False
+        return ((time.time() if now is None else now) - created) >= self._session_ttl
+
+    def expire_session(self, session_id: str) -> bool:
+        """Delete an expired session now; returns False (skipped) while a writer is active.
+
+        Expiry never runs while a writer holds the session, so no admission
+        ticket is attached at that point and nothing needs releasing.
+        """
+        try:
+            session_dir = self._session_dir(session_id)
+        except SessionNotFoundError:
+            return False
+        handle = self._cancellations.get(session_id)
+        if handle is not None:
+            return handle.expire()
+        if _has_active_writer(session_dir, self._session_ttl):
+            return False
+        shutil.rmtree(session_dir, ignore_errors=True)
+        return True
 
     def cancel_session(
         self,
@@ -1033,7 +1109,7 @@ class ResumableUploadSessionStore:
             max_chunks=self._max_chunks,
         )
         self._save_manifest(session)
-        self._cancellations.create(session_id, session_dir)
+        self._track(self._cancellations.create(session_id, session_dir))
         return session, session_token
 
     def authenticate_session(
@@ -1055,6 +1131,10 @@ class ResumableUploadSessionStore:
                 norm_owner = _normalize_owner(owner)
                 if norm_owner is None or session.owner is None or not hmac.compare_digest(norm_owner, session.owner):
                     raise SessionAuthError("session owner mismatch", code="SESSION_OWNER_MISMATCH", status_code=403)
+        # Expiry is checked after auth so unauthenticated callers learn nothing.
+        if self.is_expired(session):
+            self.expire_session(session_id)
+            raise SessionExpiredError()
         return session
 
     def get_progress(
@@ -1600,3 +1680,266 @@ def write_upload_integrity_report(
     dest.parent.mkdir(parents=True, exist_ok=True)
     dest.write_text(report.to_json() + "\n", encoding="utf-8")
     return dest
+
+
+# ---------------------------------------------------------------------------
+# Upload session expiry & operator retention preview
+# ---------------------------------------------------------------------------
+
+SESSION_PREFIX = "harpocrates-session-"
+DEFAULT_SESSION_TTL_SECONDS = 3600
+DEFAULT_RETENTION_PREVIEW_LIMIT = 500
+_MAX_RETENTION_PREVIEW_LIMIT = 5000
+_WRITER_MARKER_PREFIX = ".writer-"
+
+# Stores living in this process, so the in-process retention worker can expire
+# sessions through their cancellation handles instead of behind their backs.
+_LIVE_STORES: "weakref.WeakSet[ResumableUploadSessionStore]" = weakref.WeakSet()
+
+
+@dataclass(frozen=True)
+class SessionRetentionPreview:
+    """Read-only operator preview of expired upload sessions and reclaimable bytes."""
+
+    expired_sessions: list[dict[str, Any]]
+    expired_count: int
+    reclaimable_bytes: int
+    active_skipped_count: int
+    active_skipped_bytes: int
+    total_scanned: int
+    ttl_seconds: float
+    limit: int
+
+
+def resolve_session_ttl(explicit: int | float | None = None) -> float:
+    """Resolve the upload session TTL (seconds; 0 disables expiry)."""
+    candidates = [explicit, getattr(_upload_config(), "upload_session_ttl_seconds", None)]
+    if explicit is None and candidates[1] is None:
+        try:
+            from config import load_config
+
+            candidates.append(getattr(load_config(), "upload_session_ttl_seconds", None))
+        except Exception:
+            pass
+    for value in candidates:
+        try:
+            parsed = float(value)
+        except (TypeError, ValueError):
+            continue
+        if parsed >= 0:
+            return parsed
+    return float(DEFAULT_SESSION_TTL_SECONDS)
+
+
+def _parse_timestamp(value: Any) -> float | None:
+    if isinstance(value, (int, float)):
+        return float(value) if value > 0 else None
+    if isinstance(value, str) and value:
+        try:
+            parsed = datetime.fromisoformat(value)
+        except ValueError:
+            return None
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=timezone.utc)
+        return parsed.timestamp()
+    return None
+
+
+def _create_writer_marker(session_dir: Path) -> Optional[Path]:
+    marker = Path(session_dir) / f"{_WRITER_MARKER_PREFIX}{os.getpid()}-{uuid.uuid4().hex}"
+    try:
+        marker.touch(exist_ok=False)
+    except OSError:
+        return None
+    return marker
+
+
+def _has_active_writer(session_dir: Path, ttl_seconds: float, now: float | None = None) -> bool:
+    """True if a writer marker exists; markers older than the TTL are treated as crashed."""
+    now = time.time() if now is None else now
+    stale_after = ttl_seconds if ttl_seconds > 0 else float(DEFAULT_SESSION_TTL_SECONDS)
+    try:
+        for entry in Path(session_dir).iterdir():
+            if entry.name.startswith(_WRITER_MARKER_PREFIX):
+                try:
+                    if now - entry.stat().st_mtime < stale_after:
+                        return True
+                except OSError:
+                    continue
+    except OSError:
+        pass
+    return False
+
+
+def get_session_info(session_dir: Path | str, now: float | None = None) -> dict[str, Any]:
+    """Summarise a session directory without reading chunk payloads.
+
+    Only timestamps are read from the manifest: owner, token digests and
+    wrapped keys are never returned.
+    """
+    s_dir = Path(session_dir)
+    now = time.time() if now is None else now
+    session_id = s_dir.name[len(SESSION_PREFIX):] if s_dir.name.startswith(SESSION_PREFIX) else s_dir.name
+
+    created_at = updated_at = None
+    try:
+        manifest = json.loads((s_dir / "manifest.json").read_text(encoding="utf-8"))
+        if isinstance(manifest, dict):
+            created_at = _parse_timestamp(manifest.get("created_at"))
+            updated_at = _parse_timestamp(manifest.get("updated_at"))
+    except (OSError, ValueError):
+        pass
+    try:
+        dir_mtime = s_dir.stat().st_mtime
+    except OSError:
+        dir_mtime = now
+    created_at = created_at or dir_mtime
+    updated_at = updated_at or created_at
+
+    chunk_count = 0
+    reclaimable_bytes = 0
+    try:
+        for entry in s_dir.iterdir():
+            try:
+                if entry.is_file():
+                    reclaimable_bytes += entry.stat().st_size
+                    if entry.name.startswith("chunk-"):
+                        chunk_count += 1
+            except OSError:
+                pass
+    except OSError:
+        pass
+
+    return {
+        "session_id": session_id,
+        "created_at": created_at,
+        "updated_at": updated_at,
+        "age_seconds": round(max(0.0, now - created_at), 2),
+        "idle_seconds": round(max(0.0, now - updated_at), 2),
+        "chunk_count": chunk_count,
+        "reclaimable_bytes": reclaimable_bytes,
+    }
+
+
+def is_session_expired(
+    session_dir: Path | str,
+    ttl_seconds: float | None = None,
+    now: float | None = None,
+) -> bool:
+    """Return whether a session directory has outlived the TTL (age since creation)."""
+    ttl = resolve_session_ttl(ttl_seconds)
+    if ttl <= 0:
+        return False
+    return get_session_info(session_dir, now=now)["age_seconds"] >= ttl
+
+
+def _retention_base(temp_dir: str | Path | None, store: Optional["ResumableUploadSessionStore"]) -> Path:
+    if store is not None:
+        return store.base_dir
+    return Path(resolve_temp_dir(temp_dir) or tempfile.gettempdir())
+
+
+def _stores_for(base: Path, store: Optional["ResumableUploadSessionStore"]) -> list:
+    if store is not None:
+        return [store]
+    return [s for s in list(_LIVE_STORES) if s.base_dir == base]
+
+
+def _session_active(s_dir: Path, session_id: str, stores: list, ttl: float, now: float) -> bool:
+    for s in stores:
+        handle = s.active_handle(session_id)
+        if handle is not None and handle.active_writers > 0:
+            return True
+    return _has_active_writer(s_dir, ttl, now=now)
+
+
+def preview_upload_session_retention(
+    *,
+    temp_dir: str | Path | None = None,
+    ttl_seconds: int | float | None = None,
+    now: datetime | float | None = None,
+    store: Optional["ResumableUploadSessionStore"] = None,
+    limit: int | None = DEFAULT_RETENTION_PREVIEW_LIMIT,
+) -> SessionRetentionPreview:
+    """List expired sessions and reclaimable bytes. Read-only; scans at most *limit* dirs."""
+    now_ts = time.time() if now is None else (now.timestamp() if hasattr(now, "timestamp") else float(now))
+    ttl = resolve_session_ttl(ttl_seconds)
+    bounded = max(1, min(int(limit or DEFAULT_RETENTION_PREVIEW_LIMIT), _MAX_RETENTION_PREVIEW_LIMIT))
+    base = _retention_base(temp_dir, store)
+    stores = _stores_for(base, store)
+
+    expired: list[dict[str, Any]] = []
+    reclaimable = skipped = skipped_bytes = scanned = 0
+    try:
+        session_dirs = sorted(
+            (e for e in base.iterdir() if e.name.startswith(SESSION_PREFIX) and e.is_dir()),
+            key=lambda d: d.name,
+        )
+    except OSError:
+        session_dirs = []
+
+    for s_dir in session_dirs[:bounded]:
+        scanned += 1
+        info = get_session_info(s_dir, now=now_ts)
+        if ttl <= 0 or info["age_seconds"] < ttl:
+            continue
+        if _session_active(s_dir, info["session_id"], stores, ttl, now_ts):
+            skipped += 1
+            skipped_bytes += info["reclaimable_bytes"]
+        else:
+            expired.append(info)
+            reclaimable += info["reclaimable_bytes"]
+
+    return SessionRetentionPreview(
+        expired_sessions=expired,
+        expired_count=len(expired),
+        reclaimable_bytes=reclaimable,
+        active_skipped_count=skipped,
+        active_skipped_bytes=skipped_bytes,
+        total_scanned=scanned,
+        ttl_seconds=ttl,
+        limit=bounded,
+    )
+
+
+def purge_expired_upload_sessions(
+    *,
+    temp_dir: str | Path | None = None,
+    ttl_seconds: int | float | None = None,
+    now: datetime | float | None = None,
+    store: Optional["ResumableUploadSessionStore"] = None,
+    limit: int | None = DEFAULT_RETENTION_PREVIEW_LIMIT,
+    dry_run: bool = False,
+) -> tuple[int, int, int]:
+    """Delete expired, idle sessions; returns (purged, reclaimed_bytes, active_skipped).
+
+    Sessions with an active writer are never deleted: in-process stores are
+    asked through their cancellation handle (which also evicts the handle),
+    other processes are detected through writer marker files.
+    """
+    preview = preview_upload_session_retention(
+        temp_dir=temp_dir, ttl_seconds=ttl_seconds, now=now, store=store, limit=limit
+    )
+    if dry_run:
+        return preview.expired_count, preview.reclaimable_bytes, preview.active_skipped_count
+
+    base = _retention_base(temp_dir, store)
+    stores = _stores_for(base, store)
+    purged = reclaimed = 0
+    skipped = preview.active_skipped_count
+    for info in preview.expired_sessions:
+        session_id = info["session_id"]
+        owner_store = next((s for s in stores if s.active_handle(session_id) is not None), None)
+        if owner_store is not None:
+            removed = owner_store.expire_session(session_id)
+        else:
+            s_dir = base / f"{SESSION_PREFIX}{session_id}"
+            removed = not _has_active_writer(s_dir, preview.ttl_seconds)
+            if removed:
+                shutil.rmtree(s_dir, ignore_errors=True)
+        if removed:
+            purged += 1
+            reclaimed += info["reclaimable_bytes"]
+        else:
+            skipped += 1
+    return purged, reclaimed, skipped
