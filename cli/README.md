@@ -40,6 +40,15 @@ node dist/cli.js status --proof-id <64-hex> \
 
 `status` simulates `get_proof_status(proof_id)` against the registry and maps the result to a stable status string (`registered`, `revoked`, `expired`, or `unknown`) and exit code (`0` for `registered`, `1` for `expired`, `2` for `revoked`, `3` for `unknown`). Malformed or missing `--proof-id` values exit `2` immediately without making an RPC call.
 
+To inspect network and contract compatibility between a proof bundle (manifest) and an explicit selected configuration locally (performing no signing, no chain writes, and no RPC calls):
+
+```sh
+node dist/cli.js check-compat --manifest proof.json \
+  --contract-id C... --network testnet --output json
+```
+
+`check-compat` compares the bundle's `network` and `contractId` metadata against the selected configuration (resolving network aliases such as `testnet`, `mainnet`/`public`, and `futurenet` to their Stellar network passphrases). It exits `0` when compatible, `4` on `network_mismatch`, `5` on `contract_mismatch` (or when both network and contract mismatch), `2` on usage errors, and `8` on invalid/unreadable manifests or malformed contract IDs.
+
 To verify a signed verification receipt offline without hitting the RPC:
 
 ```sh
@@ -77,15 +86,15 @@ Script authors and CI integrations can rely on the following exit codes to deter
 
 | Code | Meaning | Emitted by |
 | :--- | :--- | :--- |
-| `0` | `valid` / `registered` / success | `verify`, `status`, `verify-receipt`, `verify-lineage` |
+| `0` | `valid` / `registered` / `compatible` / success | `verify`, `status`, `check-compat`, `verify-receipt`, `verify-lineage` |
 | `1` | `expired` | `verify`, `status`, `verify-lineage` |
-| `2` | `revoked` / usage error (missing required flag) | `verify`, `status`, `verify-lineage`, `manifest`, `hash`, `c2pa` |
+| `2` | `revoked` / usage error (missing required flag) | `verify`, `status`, `check-compat`, `verify-lineage`, `manifest`, `hash`, `c2pa` |
 | `3` | `not_found` / `missing` / `unknown` | `verify`, `status`, `verify-lineage` |
-| `4` | `network_mismatch` | `verify` |
-| `5` | `contract_mismatch` | `verify` |
+| `4` | `network_mismatch` | `verify`, `check-compat` |
+| `5` | `contract_mismatch` (or both network and contract mismatch) | `verify`, `check-compat` |
 | `6` | `incomplete` / `pending` (offline verification, skipped required checks, or bounded lineage traversal) | `verify`, `verify-lineage`, batch verification |
 | `7` | `invalid` / `failed` (failed transaction, invalid signed receipt, disputed ancestor, or lineage cycle) | `verify`, `verify-receipt`, `verify-lineage`, batch verification |
-| `8` | `error` (malformed input, unreadable file, internal error) | `verify`, `status`, `verify-receipt`, `manifest`, `hash`, `c2pa`, `verify-lineage` |
+| `8` | `error` (malformed input, unreadable file, internal error) | `verify`, `status`, `check-compat`, `verify-receipt`, `manifest`, `hash`, `c2pa`, `verify-lineage` |
 | `9` | `unavailable` (RPC timeout, unreachable network, or verification dependency failure) | `verify`, `status`, `verify-lineage`, batch verification |
 
 An offline verification exits `6` (`incomplete` / `pending`): it checks syntax and deployment binding but **cannot** establish on-chain validity. Skipped required checks (including empty batch runs or lineage graphs truncated by depth/fan-out bounds) never exit `0`. Do not treat a nonzero exit or an offline receipt as verified evidence. `--tx-hash`, when supplied, must match the manifest. An RPC request timeout (`--timeout`) or unreachable dependency exits `9` (`unavailable`), distinct from invalid verification (`7`) and malformed input (`8`).

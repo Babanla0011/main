@@ -44,6 +44,7 @@ import {
 } from './path-guard.js'
 
 export { pathsResolveToSameFile }
+import { runCheckCompat } from './compat.js'
 
 function getCliVersion(): string {
   const require = createRequire(import.meta.url)
@@ -185,6 +186,8 @@ export async function main(args: string[] = process.argv.slice(2)): Promise<void
       return await handleVerify(flags, debugLog)
     case 'status':
       return await handleStatus(flags, debugLog)
+    case 'check-compat':
+      return await handleCheckCompat(flags, debugLog)
     case 'manifest':
       return await handleManifest(flags, debugLog)
     case 'hash':
@@ -704,6 +707,19 @@ export async function handleStatus(
   exit(STATUS_EXIT_CODES[status] ?? 8)
 }
 
+export async function handleCheckCompat(
+  flags: Record<string, string>,
+  debugLog: (event: Record<string, unknown>) => void = () => {},
+): Promise<void> {
+  const code = await runCheckCompat(flags, {
+    readText,
+    writeStdout: (text) => process.stdout.write(text),
+    writeStderr: (text) => process.stderr.write(text),
+    debugLog,
+  })
+  exit(code)
+}
+
 export function helpText(): string {
   const help = `
 Harpocrates CLI – headless verification and proof utilities
@@ -715,6 +731,7 @@ Usage:
 Commands:
   verify         Verify a proof against the Stellar network.
   status         Report the on-chain lifecycle status of a proof by proof ID.
+  check-compat   Compare bundle metadata against selected network and contract config.
   verify-lineage Verify a derivative's full lineage back to registered originals.
   manifest       Create a proof manifest from metadata.
   hash           Compute the SHA-256 hash of a file.
@@ -732,6 +749,13 @@ Status options:
   --source-address  Source address for simulation.
   --network         Network: testnet, mainnet/public, futurenet, or a full passphrase (default: testnet).
   --output, -o      Output format: "text" (default) or "json".
+
+Check-compat options:
+  --manifest, -m    Path to a proof manifest JSON file (use "-" for stdin; required).
+  --contract-id     Selected contract ID on Stellar to compare against (required).
+  --network         Selected network: testnet, mainnet/public, futurenet, or a full passphrase (default: testnet).
+  --output, -o      Output format: "text" (default) or "json".
+  Performs local metadata inspection only: no signing, no chain writes, and no RPC calls.
 
 Lineage verification options:
   --output-digest  32-byte hex digest of the derivative (required).
