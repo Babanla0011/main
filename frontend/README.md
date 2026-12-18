@@ -118,3 +118,31 @@ Credential seeds may be stored locally only in the encrypted VaultEnvelope
 managed by `CredentialVault`. To verify recovery preparedness without exposing
 live credentials, use `rehearseVaultRecovery()` which executes export and
 import roundtrips exclusively through isolated in-memory state containers.
+
+## Resumable Batch Verification Checkpoints
+
+Batch verification (`src/batchVerifier.ts`, `src/batchExport.ts`) supports
+fail-closed resumable checkpoints (`harpocrates-batch-checkpoint` v1):
+
+- **Privacy-safe persistence**: Checkpoints (`BatchVerificationCheckpoint`,
+  `exportBatchCheckpoint`, `parseBatchCheckpoint`) persist only nonsecret input
+  fingerprints (slot index, `inputIndex`, caller-supplied input `id`, name, byte
+  size, `lastModified`, MIME type, and bounded head/tail SHA-256 `sampleHash`),
+  policy limits, network context, and completed sanitized results. Raw `File`
+  handles, media bytes, and wallet addresses are never persisted.
+- **Fail-closed resume validation**: `BatchVerifier.resumeBatch` (and
+  `runBatch(..., { checkpoint })`) validates input identities, policy limits
+  (`maxFileSizeBytes`, `maxTotalSizeBytes`), and network context (`apiBase`,
+  `contractId`, `network`) via `validateBatchCheckpoint` and rejects resumption
+  with `BatchCheckpointError` on any mismatch or malformed payload, before any
+  verifier state changes.
+- **Per-item cancellation & result categories**: `BatchVerifier.cancelItem(itemId)`
+  cancels a single queued (`pending`) or active (`hashing` / `processing`) item
+  via a per-item `AbortController` without stopping unrelated items, returning
+  `false` for unknown or already-terminal items. A cancelled canonical item
+  releases its hash so a later identical file is verified instead of being
+  skipped as its duplicate. `classifyBatchOutcome` maps every `BatchOutcome`
+  into a canonical `BatchResultCategory` (`verified`, `skipped`, `cancelled`,
+  `failed`, or `in-progress`), surfaced in `BatchSummary` (`verified`,
+  `skipped`, `cancelled`, `failed`), `CleanBatchReportItem.resultCategory`,
+  `exportBatchJSON` (`counts`), and `exportBatchCSV` (`Result Category`).

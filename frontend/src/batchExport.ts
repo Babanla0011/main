@@ -1,4 +1,15 @@
-import { orderBatchResults, type BatchItemResult } from './batchVerifier'
+import {
+  BATCH_CHECKPOINT_PROTOCOL,
+  BATCH_CHECKPOINT_VERSION,
+  BatchCheckpointError,
+  classifyBatchOutcome,
+  isCompletedBatchOutcome,
+  orderBatchResults,
+  type BatchItemResult,
+  type BatchOutcome,
+  type BatchResultCategory,
+  type BatchVerificationCheckpoint,
+} from './batchVerifier'
 import type { ProofManifest } from './proofManifest'
 
 export const BATCH_REPORT_PROTOCOL = 'harpocrates-batch-report' as const
@@ -65,6 +76,7 @@ export type CleanBatchReportItem = {
   archiveFileName: string
   fileSizeBytes: number
   status: string
+  resultCategory: BatchResultCategory
   videoHash: string | null
   metadataHash: string | null
   sourceHash: string | null
@@ -97,6 +109,8 @@ export type BatchResultManifest = {
   version: typeof BATCH_REPORT_VERSION
   exportedAt: string
   totalCount: number
+  /** Per-category tallies; optional so manifests exported before it still parse. */
+  counts?: Record<BatchResultCategory, number>
   results: CleanBatchReportItem[]
 }
 
@@ -590,6 +604,8 @@ export function parseBatchResultManifest(
       fileName: entry.fileName,
       fileSizeBytes: entry.fileSizeBytes,
       status: entry.status,
+      // Always derived from status so a tampered category cannot misreport results.
+      resultCategory: categoryForStatus(entry.status),
       videoHash: entry.videoHash,
       metadataHash: entry.metadataHash,
       sourceHash: entry.sourceHash,
@@ -767,6 +783,7 @@ export function sanitizeBatchResults(
     archiveFileName: archivePaths[idx],
     fileSizeBytes: item.fileSizeBytes,
     status: item.status,
+    resultCategory: classifyBatchOutcome(item.status),
     videoHash: item.videoHash,
     metadataHash: item.metadataHash,
     sourceHash: item.sourceHash,
@@ -829,11 +846,22 @@ export function exportBatchArchiveManifest(
 export function exportBatchJSON(results: BatchItemResult[]): string {
   const validated = validateBatchExportResults(results)
   const clean = sanitizeBatchResults(validated)
+  const counts: Record<BatchResultCategory, number> = {
+    verified: 0,
+    skipped: 0,
+    cancelled: 0,
+    failed: 0,
+    'in-progress': 0,
+  }
+  for (const item of clean) {
+    counts[item.resultCategory]++
+  }
   const report: BatchResultManifest = {
     protocol: BATCH_REPORT_PROTOCOL,
     version: BATCH_REPORT_VERSION,
     exportedAt: new Date().toISOString(),
     totalCount: clean.length,
+    counts,
     results: clean,
   }
   return JSON.stringify(report, null, 2)
@@ -841,7 +869,7 @@ export function exportBatchJSON(results: BatchItemResult[]): string {
 
 /**
  * Export privacy-safe, human-oriented CSV representation of batch results in
- * stable original input order, with `Input Index` and `Input ID` columns appended.
+ * stable original input order, with `Result Category`, `Input Index`, and `Input ID` columns appended.
  * Neutralizes leading spreadsheet formula prefixes (`=`, `+`, `-`, `@`, `\t`, `\r`)
  * with a leading apostrophe (`'`) while retaining exact digest and numeric fields.
  * For machine-readable consumption with unescaped field values, use `exportBatchJSON`.
@@ -864,6 +892,7 @@ export function exportBatchCSV(results: BatchItemResult[]): string {
     'Duplicate Of',
     'Failure Reason',
     'Duration (ms)',
+    'Result Category',
     'Input Index',
     'Input ID',
   ]
@@ -881,6 +910,7 @@ export function exportBatchCSV(results: BatchItemResult[]): string {
     escapeCSV(item.duplicateOf ?? ''),
     escapeCSV(item.failureReason ?? ''),
     item.durationMs !== null ? String(item.durationMs) : '',
+    escapeCSV(item.resultCategory),
     String(item.inputIndex),
     escapeCSV(item.id),
   ])
@@ -931,7 +961,154 @@ export function exportReceiptCollection(results: BatchItemResult[]): string {
   return JSON.stringify(collection, null, 2)
 }
 
+/**
+ * Serializes a batch verification checkpoint to privacy-safe JSON,
+ * persisting only nonsecret file fingerprints, policy/network context,
+ * and completed results.
+ */
+export function exportBatchCheckpoint(checkpoint: BatchVerificationCheckpoint): string {
+  const sanitized: BatchVerificationCheckpoint = {
+    protocol: BATCH_CHECKPOINT_PROTOCOL,
+    version: BATCH_CHECKPOINT_VERSION,
+    createdAt: checkpoint.createdAt,
+    updatedAt: checkpoint.updatedAt,
+    policy: {
+      maxFileSizeBytes: checkpoint.policy.maxFileSizeBytes,
+      maxTotalSizeBytes: checkpoint.policy.maxTotalSizeBytes,
+    },
+    networkContext: {
+      apiBase: checkpoint.networkContext.apiBase,
+      contractId: checkpoint.networkContext.contractId,
+      network: checkpoint.networkContext.network,
+    },
+    files: checkpoint.files.map((f) => ({
+      index: f.index,
+      inputIndex: f.inputIndex,
+      inputId: f.inputId,
+      fileName: f.fileName,
+      fileSizeBytes: f.fileSizeBytes,
+      lastModified: f.lastModified,
+      mimeType: f.mimeType,
+      sampleHash: f.sampleHash,
+    })),
+    completed: checkpoint.completed
+      .filter((item) => isCompletedBatchOutcome(item.status))
+      .map((item) => ({
+        index: item.index,
+        fileName: item.fileName,
+        fileSizeBytes: item.fileSizeBytes,
+        status: item.status,
+        videoHash: item.videoHash,
+        metadataHash: item.metadataHash,
+        sourceHash: item.sourceHash,
+        tier: item.tier,
+        chainStatus: item.chainStatus,
+        message: item.message,
+        duplicateOf: item.duplicateOf,
+        failureReason: item.failureReason,
+        durationMs: item.durationMs !== null ? Math.round(item.durationMs) : null,
+      })),
+  }
+
+  return JSON.stringify(sanitized, null, 2)
+}
+
+/**
+ * Parses and structurally validates a serialized batch verification checkpoint.
+ * Fails closed with BatchCheckpointError on malformed or unsupported payloads.
+ */
+export function parseBatchCheckpoint(raw: string): BatchVerificationCheckpoint {
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(raw)
+  } catch {
+    throw new BatchCheckpointError('invalid-format', 'Checkpoint JSON is malformed.')
+  }
+
+  if (!parsed || typeof parsed !== 'object') {
+    throw new BatchCheckpointError('invalid-format', 'Checkpoint must be a JSON object.')
+  }
+
+  const cp = parsed as Partial<BatchVerificationCheckpoint>
+  if (cp.protocol !== BATCH_CHECKPOINT_PROTOCOL || cp.version !== BATCH_CHECKPOINT_VERSION) {
+    throw new BatchCheckpointError('invalid-format', 'Unsupported checkpoint protocol or version.')
+  }
+
+  if (
+    typeof cp.createdAt !== 'string' ||
+    typeof cp.updatedAt !== 'string' ||
+    !cp.policy ||
+    typeof cp.policy.maxFileSizeBytes !== 'number' ||
+    typeof cp.policy.maxTotalSizeBytes !== 'number' ||
+    !cp.networkContext ||
+    typeof cp.networkContext.apiBase !== 'string' ||
+    typeof cp.networkContext.contractId !== 'string' ||
+    typeof cp.networkContext.network !== 'string' ||
+    !Array.isArray(cp.files) ||
+    !Array.isArray(cp.completed)
+  ) {
+    throw new BatchCheckpointError('invalid-format', 'Checkpoint is missing required fields.')
+  }
+
+  for (const f of cp.files) {
+    if (
+      !f ||
+      typeof f.index !== 'number' ||
+      typeof f.inputIndex !== 'number' ||
+      !(f.inputId === null || typeof f.inputId === 'string') ||
+      typeof f.fileName !== 'string' ||
+      typeof f.fileSizeBytes !== 'number' ||
+      typeof f.lastModified !== 'number' ||
+      typeof f.mimeType !== 'string' ||
+      typeof f.sampleHash !== 'string'
+    ) {
+      throw new BatchCheckpointError('invalid-format', 'Checkpoint contains an invalid file fingerprint.')
+    }
+  }
+
+  for (const item of cp.completed) {
+    if (
+      !item ||
+      typeof item.index !== 'number' ||
+      typeof item.fileName !== 'string' ||
+      typeof item.fileSizeBytes !== 'number' ||
+      typeof item.status !== 'string' ||
+      !isCompletedBatchOutcome(item.status as BatchOutcome)
+    ) {
+      throw new BatchCheckpointError(
+        'invalid-format',
+        'Checkpoint contains an invalid or non-completed result entry.',
+      )
+    }
+  }
+
+  return cp as BatchVerificationCheckpoint
+}
+
 const FORMULA_PREFIX_RE = /^[=+\-@\t\r]/
+
+const KNOWN_BATCH_OUTCOMES: ReadonlySet<string> = new Set<BatchOutcome>([
+  'pending',
+  'hashing',
+  'processing',
+  'confirmed',
+  'revoked',
+  'metadata-only',
+  'database-only',
+  'manifest-valid',
+  'manifest-invalid',
+  'malformed',
+  'oversized',
+  'duplicate',
+  'error',
+  'unavailable',
+  'cancelled',
+])
+
+/** Maps a parsed status string to its category; unknown statuses count as failed. */
+function categoryForStatus(status: string): BatchResultCategory {
+  return KNOWN_BATCH_OUTCOMES.has(status) ? classifyBatchOutcome(status as BatchOutcome) : 'failed'
+}
 
 function escapeCSV(val: string): string {
   if (!val) return '""'

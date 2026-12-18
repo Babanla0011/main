@@ -1,5 +1,9 @@
 import { describe, expect, it } from 'vitest'
-import type { BatchItemResult } from './batchVerifier'
+import {
+  BatchCheckpointError,
+  type BatchItemResult,
+  type BatchVerificationCheckpoint,
+} from './batchVerifier'
 import {
   BatchExportConflictError,
   detectConflictingStatements,
@@ -14,9 +18,11 @@ import {
   compareBatchManifests,
   deriveStatementIdentity,
   exportBatchCSV,
+  exportBatchCheckpoint,
   exportBatchComparisonJSON,
   exportBatchJSON,
   exportReceiptCollection,
+  parseBatchCheckpoint,
   parseBatchResultManifest,
   sanitizeBatchResults,
   validateBatchExportResults,
@@ -616,6 +622,66 @@ describe('batchExport', () => {
       expect(() =>
         compareBatchManifests(duplicateManifest, makeManifest([])),
       ).toThrow(/Duplicate statement identity in baseline manifest/)
+    })
+  })
+
+  describe('result categories and checkpoint serialization', () => {
+    it('adds result categories and per-category counts to JSON and CSV exports', () => {
+      const items = [
+        makeItem({ id: 'ok', fileName: 'ok.mp4', inputIndex: 0 }),
+        makeItem({
+          id: 'bad',
+          fileName: 'bad.mp4',
+          inputIndex: 1,
+          status: 'malformed',
+          videoHash: null,
+          metadataHash: null,
+          sourceHash: null,
+        }),
+      ]
+      const report = JSON.parse(exportBatchJSON(items)) as BatchResultManifest
+      expect(report.results.map((r) => r.resultCategory)).toEqual(['verified', 'failed'])
+      expect(report.counts).toEqual({ verified: 1, skipped: 0, cancelled: 0, failed: 1, 'in-progress': 0 })
+      expect(parseBatchResultManifest(JSON.stringify(report)).results[1].resultCategory).toBe('failed')
+
+      const csv = exportBatchCSV(items).split('\n')
+      expect(csv[0].endsWith('Result Category,Input Index,Input ID')).toBe(true)
+      expect(csv[1].endsWith(',verified,0,ok')).toBe(true)
+    })
+
+    it('round-trips checkpoints and fails closed on malformed payloads', () => {
+      const checkpoint: BatchVerificationCheckpoint = {
+        protocol: 'harpocrates-batch-checkpoint',
+        version: 1,
+        createdAt: '2026-11-19T00:00:00.000Z',
+        updatedAt: '2026-11-19T00:00:00.000Z',
+        policy: { maxFileSizeBytes: 10, maxTotalSizeBytes: 20 },
+        networkContext: { apiBase: 'http://127.0.0.1:5050', contractId: 'C1', network: 'testnet' },
+        files: [
+          {
+            index: 0,
+            inputIndex: 0,
+            inputId: null,
+            fileName: 'a.mp4',
+            fileSizeBytes: 5,
+            lastModified: 1,
+            mimeType: 'video/mp4',
+            sampleHash: 'ab'.repeat(32),
+          },
+        ],
+        completed: [],
+      }
+      expect(parseBatchCheckpoint(exportBatchCheckpoint(checkpoint))).toEqual(checkpoint)
+
+      expect(() => parseBatchCheckpoint('{not json')).toThrow(BatchCheckpointError)
+      expect(() =>
+        parseBatchCheckpoint(JSON.stringify({ ...checkpoint, files: [{ ...checkpoint.files[0], inputIndex: '0' }] })),
+      ).toThrow(BatchCheckpointError)
+      expect(() =>
+        parseBatchCheckpoint(
+          JSON.stringify({ ...checkpoint, completed: [{ index: 0, fileName: 'a.mp4', fileSizeBytes: 5, status: 'cancelled' }] }),
+        ),
+      ).toThrow(BatchCheckpointError)
     })
   })
 })
