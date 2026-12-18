@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useMemo, useRef, useState } from 'react'
 import {
   ArrowLeftRight,
   CheckCircle2,
@@ -25,6 +25,8 @@ import { VerifierSetStatusPanel } from '../components/VerifierSetStatusPanel'
 import VerificationTimeline from '../components/VerificationTimeline'
 import { VerificationDetailExplorer } from '../components/VerificationDetailExplorer'
 import { buildVerificationDetails } from '../services/verificationFlow'
+import { VerificationResultTabs } from '../components/VerificationResultTabs'
+import { resolveVerifiedStatementIdentity } from '../services/verificationFlow'
 import { shortHash } from '../utils'
 import ProvenanceCard from '../provenance/ProvenanceCard'
 import type { ProvenanceRecord } from '../provenance/provenanceModel'
@@ -113,11 +115,14 @@ export function VerifyView({ wallet, networkMismatch, verification, provenanceRe
   const [showComparison, setShowComparison] = useState(() => initialComparison !== null)
 
   // Keep videoHashInput synced when verifyHash updates externally
-  useEffect(() => {
-    if (verifyHash && !videoHashInput) {
+  const [prevVerifyHash, setPrevVerifyHash] = useState(verifyHash)
+  if (verifyHash !== prevVerifyHash) {
+    setPrevVerifyHash(verifyHash)
+    if (verifyHash) {
       setVideoHashInput(verifyHash)
+      setProofIdInput('')
     }
-  }, [verifyHash, videoHashInput])
+  }
 
   const handleManifestFile = async (file: File) => {
     const revision = selectionRevisionRef.current.next()
@@ -174,7 +179,18 @@ export function VerifyView({ wallet, networkMismatch, verification, provenanceRe
     }
   }
 
+  const statementIdentity = useMemo(() => {
+    return resolveVerifiedStatementIdentity({
+      verifyHash,
+      videoHashInput,
+      proofIdInput,
+      events,
+      chainProof,
+    })
+  }, [verifyHash, videoHashInput, proofIdInput, events, chainProof])
+
   const revocationProofId =
+    statementIdentity.proofId ??
     events.find((event) => event.video_hash === (videoHashInput || verifyHash) && event.proof_id)?.proof_id ??
     proofIdInput ??
     null
@@ -274,12 +290,18 @@ export function VerifyView({ wallet, networkMismatch, verification, provenanceRe
   )
 
   const shareLinkInput = useMemo((): VerificationShareLinkInput | null => {
-    const activeHash = videoHashInput || verifyHash
+    const activeHash = statementIdentity.statementDigest || videoHashInput || verifyHash
     if (effectiveStatus !== 'success' || !activeHash || !CONTRACT_ID) return null
-    const matchedEvent = events.find((event) => event.proof_id && event.video_hash === activeHash)
-      ?? events.find((event) => !!event.proof_id)
-    const proofId = matchedEvent?.proof_id ?? proofIdInput ?? null
-    const metadataHash = chainProof?.metadataHash ?? provenanceRecord?.metadata.metadataHash ?? null
+    const matchedEvent =
+      statementIdentity.matchingEvents[0] ??
+      events.find((event) => event.proof_id && event.video_hash === activeHash) ??
+      events.find((event) => !!event.proof_id)
+    const proofId = statementIdentity.proofId ?? matchedEvent?.proof_id ?? proofIdInput ?? null
+    const metadataHash =
+      statementIdentity.metadataHash ??
+      chainProof?.metadataHash ??
+      provenanceRecord?.metadata.metadataHash ??
+      null
     if (!proofId || !metadataHash) return null
     const tierRaw = matchedEvent?.tier
     const tier =
@@ -293,7 +315,7 @@ export function VerifyView({ wallet, networkMismatch, verification, provenanceRe
       transactionRef: provenanceRecord?.ledger.transactionHash || matchedEvent?.tx_hash || undefined,
       tier,
     }
-  }, [effectiveStatus, videoHashInput, verifyHash, events, proofIdInput, chainProof, provenanceRecord])
+  }, [effectiveStatus, statementIdentity, videoHashInput, verifyHash, events, proofIdInput, chainProof, provenanceRecord])
 
   const showTrustDimensions =
     !isStaleSuccess && (status !== 'idle' || !!chainProof || events.length > 0 || !!errorCode)
@@ -656,6 +678,13 @@ export function VerifyView({ wallet, networkMismatch, verification, provenanceRe
           errorCode={errorCode}
         />
 
+        <VerificationResultTabs
+          identity={statementIdentity}
+          status={status}
+          offline={offline}
+          chainProof={chainProof}
+        />
+
         {/* Action row — reachable on mobile, adequate touch targets */}
         <div className="verify-actions" role="group" aria-label="Verification actions">
           {isVerifying ? (
@@ -715,11 +744,11 @@ export function VerifyView({ wallet, networkMismatch, verification, provenanceRe
         <dl className="data-list">
           <div>
             <dt>Received Hash</dt>
-            <dd style={{ overflowWrap: 'anywhere', wordBreak: 'break-all', textAlign: 'right' }}>{shortHash(videoHashInput || verifyHash)}</dd>
+            <dd style={{ overflowWrap: 'anywhere', wordBreak: 'break-all', textAlign: 'right' }}>{shortHash(statementIdentity.statementDigest || videoHashInput || verifyHash)}</dd>
           </div>
           <div>
             <dt>Proof ID</dt>
-            <dd style={{ overflowWrap: 'anywhere', wordBreak: 'break-all', textAlign: 'right' }}>{shortHash(proofIdInput || revocationProofId || '')}</dd>
+            <dd style={{ overflowWrap: 'anywhere', wordBreak: 'break-all', textAlign: 'right' }}>{shortHash(statementIdentity.proofId || proofIdInput || revocationProofId || '')}</dd>
           </div>
           <div>
             <dt>Chain Status</dt>

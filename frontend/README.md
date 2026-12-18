@@ -209,3 +209,13 @@ issuer registry standing:
 | `ISSUER_CHECK_PENDING` | Issuer lookup against the on-chain registry is still in flight. |
 | `OFFLINE_NOT_CHECKED` | Offline local mode ran without querying the Stellar registry; no institutional trust decision was made. |
 
+
+## Result tabs and statement digest binding
+
+`VerificationResultTabs` (`src/components/VerificationResultTabs.tsx`) and
+`resolveVerifiedStatementIdentity` (`src/services/verificationFlow.ts`) bind the
+canonical verified statement digest and matching proof identifier across the
+`Summary`, `Chain binding`, and `Event corroboration` result tabs. Switching
+tabs preserves the exact statement identity across panels, while changing the
+underlying statement digest automatically resets active tab selection and
+dependent commitment/event inspection views.
