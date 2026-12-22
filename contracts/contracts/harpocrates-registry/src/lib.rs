@@ -6921,24 +6921,22 @@ impl HarpocratesRegistry {
     pub fn set_guardian(env: Env, admin: Address, guardian: Address) {
         require_admin(&env, &admin);
         let prev_guardian: Option<Address> = env.storage().persistent().get(&DataKey::Guardian);
+        // No-op if the guardian is already set to the requested value.
+        if Some(guardian.clone()) == prev_guardian {
+            return;
+        }
         env.storage()
             .persistent()
             .set(&DataKey::Guardian, &guardian);
-        GuardianSet {
-            guardian: guardian.clone(),
-        }
-        .publish(&env);
         if let Some(ref prev) = prev_guardian {
-            if prev != &guardian {
-                record_authority_history(
-                    &env,
-                    prev,
-                    ROLE_GUARDIAN,
-                    TRANSITION_REVOKED,
-                    Some(admin.clone()),
-                    None,
-                );
-            }
+            record_authority_history(
+                &env,
+                prev,
+                ROLE_GUARDIAN,
+                TRANSITION_REVOKED,
+                Some(admin.clone()),
+                None,
+            );
         }
         record_authority_history(
             &env,
@@ -6948,6 +6946,10 @@ impl HarpocratesRegistry {
             Some(admin),
             None,
         );
+        GuardianSet {
+            guardian: guardian.clone(),
+        }
+        .publish(&env);
     }
 
     /// Remove the emergency-pause guardian role. Admin-only.
@@ -7279,11 +7281,14 @@ impl HarpocratesRegistry {
         require_admin(&env, &admin);
 
         let mut record = get_schema_record(&env, &schema_hash);
-        record.active = false;
-        env.storage()
-            .persistent()
-            .set(&DataKey::Schema(schema_hash.clone()), &record);
-        SchemaDeprecated { schema_hash }.publish(&env);
+        if record.active {
+            record.active = false;
+            env.storage()
+                .persistent()
+                .set(&DataKey::Schema(schema_hash.clone()), &record);
+            SchemaDeprecated { schema_hash }.publish(&env);
+        }
+        // If already inactive, this is a no-op: leave history and events unchanged.
     }
 
     pub fn reactivate_schema(env: Env, admin: Address, schema_hash: BytesN<32>) {

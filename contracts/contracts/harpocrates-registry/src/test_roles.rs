@@ -1411,3 +1411,24 @@ fn expired_queued_transition_can_be_replaced_at_same_revision() {
     assert_eq!(client.get_admin(), Some(candidate_b));
     assert_eq!(client.get_role_revision(), 2);
 }
+
+#[test]
+fn setting_the_current_guardian_again_is_a_no_op() {
+    let (env, contract_id, admin) = setup();
+    let client = HarpocratesRegistryClient::new(&env, &contract_id);
+    let guardian = Address::generate(&env);
+
+    client.set_guardian(&admin, &guardian);
+    assert!(event_test_utils::has_event(&env, &["guardian", "set"]));
+    let count = client.get_authority_history_count();
+
+    client.set_guardian(&admin, &guardian);
+    assert!(!event_test_utils::has_event(&env, &["guardian", "set"]));
+    assert_eq!(client.get_authority_history_count(), count);
+
+    // A real reassignment still records revoke + add and emits the event.
+    let replacement = Address::generate(&env);
+    client.set_guardian(&admin, &replacement);
+    assert!(event_test_utils::has_event(&env, &["guardian", "set"]));
+    assert_eq!(client.get_authority_history_count(), count + 2);
+}

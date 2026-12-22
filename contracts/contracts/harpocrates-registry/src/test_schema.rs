@@ -273,3 +273,18 @@ fn test_get_registry_limits() {
     assert_eq!(limits.evidence_metadata_hash_bytes, 32);
     assert_eq!(limits.schema_version, 2);
 }
+
+#[test]
+fn test_repeated_deprecate_schema_is_a_no_op() {
+    let (env, client, admin) = setup_env();
+    let schema_hash = bytes32(&env, 0x01);
+    let ns = bytes32(&env, 0x02);
+    client.add_schema(&admin, &schema_hash, &ns, &1, &2);
+
+    client.deprecate_schema(&admin, &schema_hash);
+    assert!(event_test_utils::has_event(&env, &["schema", "deprecate"]));
+
+    client.deprecate_schema(&admin, &schema_hash);
+    assert!(!event_test_utils::has_event(&env, &["schema", "deprecate"]));
+    assert!(!client.get_schema(&schema_hash).unwrap().active);
+}
