@@ -7,8 +7,11 @@ consent summary credential stripping, and fail-closed verification.
 
 from __future__ import annotations
 
+import base64
 import copy
+import gzip
 import json
+import tracemalloc
 
 import pytest
 
@@ -22,12 +25,14 @@ from analytics.export_manager import (
     CONSENT_STATE_GRANTED,
     EXCLUDED_SENSITIVE_CLASSES,
     MANIFEST_DIGEST_PREFIX,
+    VERIFY_MAX_DECOMPRESSED_PAYLOAD_BYTES,
     ExportManager,
     ExportPolicy,
     TenantExportManifest,
     build_tenant_export_manifest,
     compute_manifest_digest,
     compute_redaction_policy_digest,
+    inspect_export_payload,
     is_sensitive_record_class,
     verify_tenant_export_manifest,
 )
@@ -306,6 +311,104 @@ def test_verify_manifest_fails_closed_on_malformed_or_missing_fields():
     assert "malformed_manifest_digest" in errors
     assert "sensitive_record_class_present:evidence_media" in errors
     assert "missing_required_excluded_sensitive_classes" in errors
+
+
+def _compressed_payload(entries: list) -> str:
+    """Serialize entries to the base64(gzip(json)) encoding used by exports."""
+    serialized = json.dumps(entries, sort_keys=True, separators=(",", ":"))
+    return base64.b64encode(gzip.compress(serialized.encode("utf-8"))).decode("ascii")
+
+
+def _manifest_for_payload(payload: str, *, entry_count: int, record_classes=("audit_event",)):
+    return build_tenant_export_manifest(
+        artifact_id="exp-v1:1726",
+        serialized_payload=payload,
+        entry_count=entry_count,
+        record_classes=record_classes,
+    )
+
+
+def test_compressed_payload_entry_count_is_now_checked():
+    entries = [{"entry_id": "e1"}, {"entry_id": "e2"}]
+    payload = _compressed_payload(entries)
+    manifest = _manifest_for_payload(payload, entry_count=2)
+    ok, errors = verify_tenant_export_manifest(manifest, payload)
+    assert ok and errors == []
+
+    stale = _manifest_for_payload(payload, entry_count=1)
+    ok, errors = verify_tenant_export_manifest(stale, payload)
+    assert not ok
+    assert "entry_count_mismatch" in errors
+
+
+def test_compressed_payload_leak_checks_apply():
+    leaking = [{"entry_id": "e1", "message_summary": "Bearer supersecrettoken123"}]
+    payload = _compressed_payload(leaking)
+    manifest = _manifest_for_payload(payload, entry_count=1)
+    ok, errors = verify_tenant_export_manifest(manifest, payload)
+    assert not ok
+    assert "payload_contains_credential:message_summary" in errors
+
+
+def test_non_list_json_payload_fails_closed():
+    payload = '{"entries": []}'
+    manifest = _manifest_for_payload(payload, entry_count=0)
+    ok, errors = verify_tenant_export_manifest(manifest, payload)
+    assert not ok
+    assert "payload_not_entry_list" in errors
+
+
+def test_unparseable_payload_fails_closed():
+    payload = "not-a-json-payload"
+    manifest = _manifest_for_payload(payload, entry_count=0)
+    ok, errors = verify_tenant_export_manifest(manifest, payload)
+    assert not ok
+    assert "payload_unparseable" in errors
+
+
+def test_corrupt_compressed_payload_fails_closed():
+    entries = [{"entry_id": "e1"}]
+    payload = _compressed_payload(entries)
+    corrupt = payload[:-8] + "AAAAAAA="
+    manifest = _manifest_for_payload(payload, entry_count=1)
+    ok, errors = verify_tenant_export_manifest(manifest, corrupt)
+    assert not ok
+    assert any(
+        code in errors
+        for code in ("payload_decompression_failed", "payload_unparseable", "payload_not_entry_list")
+    )
+
+
+def test_decompression_bomb_is_rejected_with_bounded_memory():
+    pad = "A" * (VERIFY_MAX_DECOMPRESSED_PAYLOAD_BYTES + 2 * 1024 * 1024)
+    bomb = _compressed_payload([{"entry_id": "e1", "message_summary": pad}])
+    assert len(bomb) < 64 * 1024
+    manifest = _manifest_for_payload(bomb, entry_count=1)
+
+    tracemalloc.start()
+    try:
+        ok, errors = verify_tenant_export_manifest(manifest, bomb)
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+
+    assert not ok
+    assert "payload_decompression_exceeds_bound" in errors
+    assert peak < VERIFY_MAX_DECOMPRESSED_PAYLOAD_BYTES * 2
+
+
+def test_inspect_export_payload_decodes_within_bound_and_reports_failures():
+    entries, errors = inspect_export_payload(_compressed_payload([{"entry_id": "e1"}]))
+    assert errors == [] and entries == [{"entry_id": "e1"}]
+
+    entries, errors = inspect_export_payload(json.dumps([{"entry_id": "e1"}]))
+    assert errors == [] and entries == [{"entry_id": "e1"}]
+
+    entries, errors = inspect_export_payload('{"not": "a list"}')
+    assert entries is None and errors == ["payload_not_entry_list"]
+
+    entries, errors = inspect_export_payload("garbage")
+    assert entries is None and errors == ["payload_unparseable"]
 
 
 def test_unverified_shadow_export_produces_empty_verifiable_manifest():

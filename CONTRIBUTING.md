@@ -197,3 +197,23 @@ release gate and before commits that touch contributor docs or `devx/`:
 python3 devx/check_contributor_commands.py
 python3 -m pytest devx/test_check_contributor_commands.py -q
 ```
+
+### 5.2 Duplicate top-level definitions
+
+The duplicate-definition check reports files that define the same top-level
+Python or TypeScript function more than once, which silently shadows the
+earlier implementation. Overload signatures (`@overload` in Python and
+body-less TypeScript overload declarations) as well as nested functions and
+class methods are excluded. Existing reviewed duplicates are recorded in
+`devx/duplicate_definition_baseline.json`; any new duplicate fails the check.
+
+```bash
+python3 devx/check_duplicate_definitions.py
+python3 devx/check_duplicate_definitions.py --no-baseline
+python3 -m pytest devx/test_check_duplicate_definitions.py -q
+```
+
+Run the check before opening a PR that adds or moves Python/TypeScript
+functions. To inspect every current duplicate while ignoring the baseline, pass
+`--no-baseline`; add a reviewed entry with its occurrence count to the baseline
+file when intentionally deferring a fix.

@@ -1042,7 +1042,7 @@ upload and proof endpoints.
 | Property | Guarantee |
 |----------|-----------|
 | Trust boundary | Public HTTP edge; key is the real client IP, never raw forwarded headers |
-| Default windows | embed/extract/register 30/min, silent-witness 20/min, upload-session 60/min, chunk 240/min |
+| Default windows | embed/extract/register 30/min, silent-witness 20/min, aggregate-proof 10/min, upload-session 60/min, chunk 240/min |
 | Failure response | Stable JSON `RATE_LIMITED` envelope with `request_id`; `Retry-After` + `X-RateLimit-*` headers |
 | Privacy | Counters and logs never include media bytes, witness values, secrets, or raw forwarded headers |
 | Malformed input | Oversized/unknown paths still counted per client; spoofed `X-Forwarded-For` ignored unless the peer is a trusted proxy |

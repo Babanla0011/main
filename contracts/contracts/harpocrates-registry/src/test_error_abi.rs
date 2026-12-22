@@ -176,6 +176,9 @@ fn canonical_name(err: RegistryError) -> &'static str {
         RegistryError::MissingIntentDigest => "MissingIntentDigest",
         RegistryError::InvalidRoleInvitationExpiry => "InvalidRoleInvitationExpiry",
         RegistryError::RoleInvitationExpired => "RoleInvitationExpired",
+        RegistryError::DuplicateSchema => "DuplicateSchema",
+        RegistryError::InvalidSchemaParameters => "InvalidSchemaParameters",
+        RegistryError::ProofAlreadyRevoked => "ProofAlreadyRevoked",
     }
 }
 
@@ -299,6 +302,9 @@ const ALL_VARIANTS: &[RegistryError] = &[
     RegistryError::MissingIntentDigest,
     RegistryError::InvalidRoleInvitationExpiry,
     RegistryError::RoleInvitationExpired,
+    RegistryError::DuplicateSchema,
+    RegistryError::InvalidSchemaParameters,
+    RegistryError::ProofAlreadyRevoked,
 ];
 
 #[cfg(test)]

@@ -357,11 +357,21 @@ From PowerShell on Windows:
 .\zk\noir\scripts\build-silent-witness-wsl.ps1
 ```
 
-Generate proof artifacts for a specific video hash:
+Generate proof artifacts for a specific video hash (passing secrets as JSON on standard input so they do not appear in process listings):
+
+```powershell
+'{"credential_secret":"YOUR_FIELD_DECIMAL","nullifier_secret":"YOUR_FIELD_DECIMAL"}' | `
+  python zk/tools/build_circuits.py generate silent_witness `
+    --video-hash YOUR_32_BYTE_HEX `
+    --secrets-stdin
+```
+
+For local debugging only, CLI secret arguments (`--credential-secret`, `--nullifier-secret`, or positional secrets) remain available behind `--allow-cli-secrets` and emit a warning on `stderr`:
 
 ```powershell
 python zk/tools/build_circuits.py generate silent_witness `
   --video-hash YOUR_32_BYTE_HEX `
+  --allow-cli-secrets `
   --credential-secret YOUR_FIELD_DECIMAL `
   --nullifier-secret YOUR_FIELD_DECIMAL
 ```
@@ -370,8 +380,11 @@ or via the PowerShell wrapper:
 .\zk\noir\scripts\generate-silent-witness-wsl.ps1 `
   -VideoHash YOUR_32_BYTE_HEX `
   -CredentialSecret YOUR_FIELD_DECIMAL `
-  -NullifierSecret YOUR_FIELD_DECIMAL
+  -NullifierSecret YOUR_FIELD_DECIMAL `
+  -VerifierScope 0 `
+  -Epoch 0
 ```
+The WSL wrapper forwards `-VerifierScope` and `-Epoch` explicitly (`--verifier-scope`, `--epoch`) to `build_circuits.py generate`, and resolves `nargo` and `bb` from `NARGO_BIN`/`BB_BIN`, `$HOME/.nargo/bin`, `$HOME/.bb`, or `PATH` (enforcing the versions pinned in `zk/toolchain.lock.json`).
 
 ## Browser Prover
 

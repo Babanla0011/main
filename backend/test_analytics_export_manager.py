@@ -4,7 +4,10 @@ All tests are hermetic: they use in-memory entries and a fresh LogProcessor
 per test, with no network, filesystem or shared global state.
 """
 
+import base64
+import gzip
 import json
+import tracemalloc
 
 import pytest
 
@@ -14,6 +17,7 @@ from analytics.export_manager import (
     ExportPolicy,
 )
 from analytics.log_processor import (
+    AnalyticsImportError,
     LogEntry,
     LogProcessor,
     validate_log_export_safety,
@@ -414,3 +418,109 @@ def test_create_export_empty_store_is_distinct_from_unavailable():
     assert art is not None
     assert count == 0
     assert json.loads(serialized) == []
+
+
+# ------------------------------------------------- bounded compressed import
+
+
+def _compressed_payload(payload: str) -> str:
+    comp = gzip.compress(payload.encode("utf-8"))
+    return base64.b64encode(comp).decode("ascii")
+
+
+def _entry_list_payload(entry_ids) -> str:
+    return json.dumps([
+        {"entry_id": eid, "event_name": "evt", "message_summary": "ok", "timestamp_epoch_seconds": float(i)}
+        for i, eid in enumerate(entry_ids)
+    ])
+
+
+def test_import_compressed_round_trip_still_works():
+    proc = LogProcessor()
+    payload = _entry_list_payload(["a", "b", "c"])
+    encoded = _compressed_payload(payload)
+    entries = proc.import_json_logs(encoded, compressed=True)
+    assert [e.entry_id for e in entries] == ["a", "b", "c"]
+
+
+def test_import_compressed_rejects_payload_over_limit():
+    proc = LogProcessor()
+    payload = _entry_list_payload(["a" * 5000] * 20)
+    encoded = _compressed_payload(payload)
+    with pytest.raises(AnalyticsImportError):
+        proc.import_json_logs(encoded, compressed=True, max_import_bytes=1024)
+
+
+def test_import_compressed_limit_boundary_is_inclusive():
+    proc = LogProcessor()
+    payload = _entry_list_payload(["a", "b", "c"])
+    encoded = _compressed_payload(payload)
+    size = len(payload.encode("utf-8"))
+    entries = proc.import_json_logs(encoded, compressed=True, max_import_bytes=size)
+    assert len(entries) == 3
+    with pytest.raises(AnalyticsImportError):
+        proc.import_json_logs(encoded, compressed=True, max_import_bytes=size - 1)
+
+
+def test_import_compressed_rejects_truncated_gzip():
+    proc = LogProcessor()
+    payload = _entry_list_payload(["a"])
+    comp = gzip.compress(payload.encode("utf-8"))
+    encoded = base64.b64encode(comp[:-5]).decode("ascii")
+    with pytest.raises(AnalyticsImportError):
+        proc.import_json_logs(encoded, compressed=True)
+
+
+def test_import_compressed_rejects_invalid_base64():
+    proc = LogProcessor()
+    with pytest.raises(AnalyticsImportError):
+        proc.import_json_logs("!!!not base64!!!", compressed=True)
+
+
+def test_import_compressed_rejects_plain_json_text():
+    proc = LogProcessor()
+    payload = json.dumps([{"entry_id": "a"}])
+    with pytest.raises(AnalyticsImportError):
+        proc.import_json_logs(payload, compressed=True)
+
+
+def test_import_compressed_rejects_non_gzip_payload():
+    proc = LogProcessor()
+    encoded = base64.b64encode(b"not a gzip payload").decode("ascii")
+    with pytest.raises(AnalyticsImportError):
+        proc.import_json_logs(encoded, compressed=True)
+
+
+def test_import_compressed_rejects_non_utf8_payload():
+    proc = LogProcessor()
+    comp = gzip.compress(b"\xff\xfe\x00\x01")
+    encoded = base64.b64encode(comp).decode("ascii")
+    with pytest.raises(AnalyticsImportError):
+        proc.import_json_logs(encoded, compressed=True)
+
+
+def test_module_import_rejects_invalid_base64():
+    from analytics.log_processor import import_json_logs
+    with pytest.raises(AnalyticsImportError):
+        import_json_logs("!!!not base64!!!", compressed=True)
+
+
+def test_import_compressed_rejects_bomb_with_bounded_memory():
+    proc = LogProcessor()
+    comp = gzip.compress(bytes(1024 * 1024))
+    encoded = base64.b64encode(comp).decode("ascii")
+    tracemalloc.start()
+    try:
+        with pytest.raises(AnalyticsImportError):
+            proc.import_json_logs(encoded, compressed=True, max_import_bytes=1024)
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert peak < 64 * 1024
+
+
+def test_plain_import_still_works():
+    proc = LogProcessor()
+    payload = _entry_list_payload(["a", "b"])
+    entries = proc.import_json_logs(payload)
+    assert [e.entry_id for e in entries] == ["a", "b"]

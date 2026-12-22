@@ -10,6 +10,7 @@ import threading
 import time
 import traceback
 import uuid
+import zlib
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -20,6 +21,14 @@ except Exception:
 
 
 EXPORT_LOG_VERSION = "1.0.0"
+
+# Default upper bound on the decompressed size of an imported compressed
+# analytics log payload.
+MAX_IMPORT_BYTES = 4_194_304
+
+
+class AnalyticsImportError(ValueError):
+    """Raised when a compressed analytics log import payload is invalid or oversized."""
 
 
 VALID_SEVERITIES = {"debug", "info", "warning", "error", "critical", "fatal"}
@@ -616,27 +625,80 @@ class LogProcessor:
         serialized: str,
         compressed: bool = False,
         max_entries: int = 64,
+        max_import_bytes: int = MAX_IMPORT_BYTES,
     ) -> List[LogEntry]:
+        """Import and validate a JSON log payload.
+
+        ``sanitized`` and ``export_safe`` from the input are **ignored**.
+        Each entry is validated with :meth:`validate_log_export_safety` after
+        construction; entries that fail are quarantined (dropped).  A
+        structured rejection summary (counts by reason, no entry contents) is
+        available via :meth:`import_json_logs_with_report`.
+        """
+        entries, _report = self._import_json_logs_internal(
+            serialized=serialized,
+            compressed=compressed,
+            max_entries=max_entries,
+            max_import_bytes=max_import_bytes,
+        )
+        return entries
+
+    def import_json_logs_with_report(
+        self,
+        serialized: str,
+        compressed: bool = False,
+        max_entries: int = 64,
+        max_import_bytes: int = MAX_IMPORT_BYTES,
+    ) -> Tuple[List[LogEntry], Dict[str, int]]:
+        """Like :meth:`import_json_logs` but also returns a rejection report.
+
+        The second element is a ``{reason: count}`` mapping tallying why
+        entries were quarantined.  Reasons are the same tokens produced by
+        :func:`validate_log_export_safety` (e.g. ``"invalid_label_key:foo"``,
+        ``"message_summary_too_long"``).  Entry contents — ids, messages,
+        labels — are never included in the report.
+        """
+        return self._import_json_logs_internal(
+            serialized=serialized,
+            compressed=compressed,
+            max_entries=max_entries,
+            max_import_bytes=max_import_bytes,
+        )
+
+    def _import_json_logs_internal(
+        self,
+        serialized: str,
+        compressed: bool = False,
+        max_entries: int = 64,
+        max_import_bytes: int = MAX_IMPORT_BYTES,
+    ) -> Tuple[List[LogEntry], Dict[str, int]]:
+        """Parse, validate and return imported log entries with a rejection report.
+
+        ``sanitized``, ``export_safe``, and ``export_signature`` from the
+        incoming payload are **never trusted**; they are always recomputed from
+        validation.  Entries that fail :meth:`validate_log_export_safety` are
+        quarantined (omitted from the returned list).  The report maps each
+        rejection reason token to the number of entries rejected for that
+        reason; a single entry may contribute to multiple reason buckets.
+        Entry contents are not included in the report.
+        """
         data_str: str
         if compressed:
-            try:
-                decoded = base64.b64decode(serialized.encode("ascii"))
-                decompressed = gzip.decompress(decoded)
-                data_str = decompressed.decode("utf-8")
-            except Exception:
-                data_str = serialized
+            data_str = _decode_import_payload(serialized, max_import_bytes)
         else:
             data_str = serialized
 
         try:
             parsed = json.loads(data_str)
         except Exception:
-            return []
+            return [], {}
 
         if not isinstance(parsed, list):
-            return []
+            return [], {}
 
         results: List[LogEntry] = []
+        rejection_counts: Dict[str, int] = {}
+
         for item in parsed[:max_entries]:
             if not isinstance(item, dict):
                 continue
@@ -660,6 +722,8 @@ class LogProcessor:
                 filtered_counters = self._filter_counters(counters_raw)
                 annotations_raw = item.get("annotations", {}) or {}
                 filtered_annotations = self._filter_labels(annotations_raw)
+                # sanitized, export_safe and export_signature are never copied
+                # from the input — they are derived from validation below.
                 entry = LogEntry(
                     entry_id=entry_id,
                     schema_version=item.get("schema_version", EXPORT_LOG_VERSION),
@@ -682,18 +746,31 @@ class LogProcessor:
                     lifecycle_state=item.get("lifecycle_state"),
                     labels=filtered_labels,
                     counters=filtered_counters,
-                    sanitized=bool(item.get("sanitized", False)),
-                    export_safe=bool(item.get("export_safe", False)),
-                    export_signature=item.get("export_signature"),
+                    sanitized=False,
+                    export_safe=False,
+                    export_signature=None,
                     source=_cap_bytes(item.get("source", "backend"), 64),
                     annotations=filtered_annotations,
                     consent_policy_revision=item.get("consent_policy_revision"),
                 )
-                validate_log_export_safety(entry)
-                results.append(entry)
+                # Recompute safety from the entry's actual content.  The
+                # instance method mutates export_safe and export_signature on
+                # pass and sets sanitized via the same path.
+                passed, reasons = self.validate_log_export_safety(entry)
+                if passed:
+                    entry.sanitized = True
+                    results.append(entry)
+                else:
+                    # Quarantine: tally each reason without echoing the entry.
+                    for reason in reasons:
+                        # Normalise per-key reasons to their base token so
+                        # counts stay bounded (e.g. "invalid_label_key:foo"
+                        # → "invalid_label_key").
+                        base = reason.split(":")[0]
+                        rejection_counts[base] = rejection_counts.get(base, 0) + 1
             except Exception:
                 continue
-        return results
+        return results, rejection_counts
 
     def validate_log_export_safety(self, entry: LogEntry) -> Tuple[bool, List[str]]:
         passed, reasons = validate_log_export_safety(entry)
@@ -826,16 +903,71 @@ def export_json_logs(
     )
 
 
+def _decompress_gzip_bounded(data: bytes, max_bytes: int) -> bytes:
+    decompressor = zlib.decompressobj(16 + zlib.MAX_WBITS)
+    try:
+        output = decompressor.decompress(data, max_bytes + 1)
+    except zlib.error as exc:
+        raise AnalyticsImportError("invalid gzip payload") from exc
+    if len(output) > max_bytes:
+        raise AnalyticsImportError(
+            f"decompressed payload exceeds the limit of {max_bytes} bytes"
+        )
+    if not decompressor.eof:
+        raise AnalyticsImportError("truncated gzip payload")
+    if decompressor.unconsumed_tail:
+        raise AnalyticsImportError(
+            f"decompressed payload exceeds the limit of {max_bytes} bytes"
+        )
+    if decompressor.unused_data:
+        raise AnalyticsImportError("trailing data after the gzip payload")
+    return output
+
+
+def _decode_import_payload(serialized: str, max_bytes: int) -> str:
+    try:
+        encoded = serialized.encode("ascii")
+    except UnicodeEncodeError as exc:
+        raise AnalyticsImportError("payload is not ascii base64") from exc
+    try:
+        decoded = base64.b64decode(encoded, validate=True)
+    except Exception as exc:
+        raise AnalyticsImportError("payload is not valid base64") from exc
+    decompressed = _decompress_gzip_bounded(decoded, max_bytes)
+    try:
+        return decompressed.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise AnalyticsImportError("decompressed payload is not valid utf-8") from exc
+
+
 def import_json_logs(
     serialized: str,
     compressed: bool = False,
     max_entries: int = 64,
+    max_import_bytes: int = MAX_IMPORT_BYTES,
 ) -> List[LogEntry]:
     proc = LogProcessor()
     return proc.import_json_logs(
         serialized=serialized,
         compressed=compressed,
         max_entries=max_entries,
+        max_import_bytes=max_import_bytes,
+    )
+
+
+def import_json_logs_with_report(
+    serialized: str,
+    compressed: bool = False,
+    max_entries: int = 64,
+    max_import_bytes: int = MAX_IMPORT_BYTES,
+) -> Tuple[List[LogEntry], Dict[str, int]]:
+    """Module-level convenience wrapper for :meth:`LogProcessor.import_json_logs_with_report`."""
+    proc = LogProcessor()
+    return proc.import_json_logs_with_report(
+        serialized=serialized,
+        compressed=compressed,
+        max_entries=max_entries,
+        max_import_bytes=max_import_bytes,
     )
 
 

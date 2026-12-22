@@ -1,8 +1,11 @@
 from __future__ import annotations
 
+import base64
 import dataclasses
+import gzip
 import hashlib
 import hmac
+import io
 import json
 import os
 import re
@@ -41,6 +44,15 @@ MANIFEST_DIGEST_PREFIX = "mft-v1:"
 MANIFEST_DOMAIN_SEPARATOR = "harpocrates-tenant-export-manifest-v1:"
 REDACTION_POLICY_DIGEST_PREFIX = "rpol-v1:"
 REDACTION_POLICY_DOMAIN_SEPARATOR = "harpocrates-redaction-policy-v1:"
+
+# Verification-time inspection bounds for tenant export payloads.
+# Compressed exports are base64(gzip(json)); both the encoded payload and the
+# inflated bytes are bounded so a hostile payload cannot serve as a
+# decompression bomb while being inspected for entry-count and leak checks.
+VERIFY_MAX_COMPRESSED_PAYLOAD_CHARS: int = 16 * 1024 * 1024
+VERIFY_MAX_DECOMPRESSED_PAYLOAD_BYTES: int = 32 * 1024 * 1024
+
+_BASE64_PAYLOAD_RE = re.compile(r"^[A-Za-z0-9+/]+={0,2}$")
 
 # Default upper bound on a single export's date range (90 days in seconds).
 # Requests exceeding this are rejected before any storage access.
@@ -447,6 +459,74 @@ def build_tenant_export_manifest(
     return manifest
 
 
+def _decompress_payload_bounded(compressed: bytes) -> Tuple[Optional[bytes], Optional[str]]:
+    """Inflate gzip bytes while refusing to exceed the decompression bound."""
+    chunks: List[bytes] = []
+    total = 0
+    try:
+        with gzip.GzipFile(fileobj=io.BytesIO(compressed)) as reader:
+            while True:
+                chunk = reader.read(65536)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > VERIFY_MAX_DECOMPRESSED_PAYLOAD_BYTES:
+                    return None, "payload_decompression_exceeds_bound"
+                chunks.append(chunk)
+    except Exception:
+        return None, "payload_decompression_failed"
+    return b"".join(chunks), None
+
+
+def inspect_export_payload(serialized_payload: Any) -> Tuple[Optional[List[Any]], List[str]]:
+    """Parse a tenant export payload into its entry list, decoding compressed payloads.
+
+    Returns ``(entries, errors)``. ``entries`` is the parsed entry list on
+    success and ``None`` on failure, in which case ``errors`` carries at least
+    one machine-readable reason. Payloads that cannot be parsed as an entry
+    list, including compressed payloads that cannot be decoded or inflated
+    within the configured bounds, are never reported as inspected.
+    """
+    errors: List[str] = []
+    if isinstance(serialized_payload, str):
+        try:
+            parsed = json.loads(serialized_payload)
+        except Exception:
+            parsed = None
+        if isinstance(parsed, list):
+            return parsed, errors
+        if parsed is not None:
+            # Valid JSON that is not an entry list (for example an object) can
+            # never satisfy the entry-count or leak checks: fail closed.
+            errors.append("payload_not_entry_list")
+            return None, errors
+        compact = "".join(serialized_payload.split())
+        if compact and _BASE64_PAYLOAD_RE.match(compact):
+            if len(compact) > VERIFY_MAX_COMPRESSED_PAYLOAD_CHARS:
+                return None, ["payload_compressed_exceeds_bound"]
+            try:
+                compressed = base64.b64decode(compact, validate=True)
+            except Exception:
+                compressed = None
+            if compressed is not None:
+                inflated, decode_error = _decompress_payload_bounded(compressed)
+                if decode_error is not None:
+                    return None, [decode_error]
+                if inflated is not None:
+                    try:
+                        decoded_parsed = json.loads(inflated.decode("utf-8"))
+                    except Exception:
+                        decoded_parsed = None
+                    if isinstance(decoded_parsed, list):
+                        return decoded_parsed, errors
+                    errors.append("payload_not_entry_list")
+                    return None, errors
+        errors.append("payload_unparseable")
+        return None, errors
+    errors.append("payload_unparseable")
+    return None, errors
+
+
 def verify_tenant_export_manifest(
     manifest: TenantExportManifest,
     serialized_payload: str,
@@ -496,15 +576,15 @@ def verify_tenant_export_manifest(
         if not hmac.compare_digest(manifest.tenant_tag or "", expected_tenant_tag):
             errors.append("tenant_tag_mismatch")
 
-    # Inspect uncompressed JSON payloads for leaked sensitive keys or credential markers.
-    try:
-        parsed = json.loads(serialized_payload)
-    except Exception:
-        parsed = None
-    if isinstance(parsed, list):
-        if len(parsed) != manifest.entry_count:
+    # Inspect the payload for entry-count agreement and leaked sensitive keys
+    # or credential markers. Compressed payloads are decoded within the
+    # verification bounds above; an uninspectable payload never passes.
+    entries, inspect_errors = inspect_export_payload(serialized_payload)
+    errors.extend(inspect_errors)
+    if entries is not None:
+        if len(entries) != manifest.entry_count:
             errors.append("entry_count_mismatch")
-        for item in parsed:
+        for item in entries:
             if not isinstance(item, dict):
                 continue
             labels = item.get("labels")

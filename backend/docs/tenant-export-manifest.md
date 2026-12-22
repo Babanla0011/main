@@ -41,4 +41,8 @@ Use `verify_tenant_export_manifest(manifest, serialized_payload, *, expected_red
 - Verifies `record_classes` is canonical and contains zero sensitive classes.
 - Verifies `excluded_sensitive_classes` includes all required sensitive classes.
 - Optionally enforces expected `redaction_policy_digest` and `tenant_tag`.
-- Scans uncompressed JSON payloads for leaked sensitive keys or credential markers and checks `entry_count`.
+- Optionally enforces expected `redaction_policy_digest` and `tenant_tag`.
+- Parses the serialized payload into its entry list before applying the `entry_count` check and the leaked-key / credential-marker scan. Uncompressed JSON payloads are parsed directly. Compressed payloads (base64-encoded gzip, as produced by `LogProcessor.export_json_logs(compress=True)`) are decoded and inflated during verification, bounded by `VERIFY_MAX_COMPRESSED_PAYLOAD_CHARS` (16 MiB of encoded text) and `VERIFY_MAX_DECOMPRESSED_PAYLOAD_BYTES` (32 MiB of inflated bytes); streaming inflation stops and fails closed as soon as the bound is exceeded, so a hostile payload cannot act as a decompression bomb.
+- Fails closed whenever the payload cannot be inspected: payloads that are not valid JSON entry lists, payloads whose JSON parses to a non-list value, and compressed payloads that cannot be base64-decoded, gunzipped, or parsed as an entry list all fail verification with a machine-readable error (`payload_unparseable`, `payload_not_entry_list`, `payload_decompression_failed`, `payload_decompression_exceeds_bound`, `payload_compressed_exceeds_bound`). An uninspected payload is never treated as a passing verification.
+
+The payload inspection helper `inspect_export_payload(serialized_payload)` is exported from `analytics.export_manager` (and re-exported by `analytics`) for callers that need the same bounded decoding behaviour independently of manifest verification.
