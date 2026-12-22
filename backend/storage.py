@@ -323,6 +323,73 @@ purge_stale_job_files = sweep_job_files
 #     When set it is added to the protected-paths set so that evidence
 #     blobs can never overwrite it.
 
+_BLOB_TMP_PREFIX = ".blob-write-"
+_BLOB_TMP_SUFFIX = ".tmp"
+_BLOB_FILE_MODE = 0o600
+
+
+def _assert_same_blob(destination: Path, data: bytes) -> None:
+    """No-op for identical bytes; never overwrite a blob with different bytes."""
+    existing_digest = _sha256_file(destination)
+    incoming_digest = hashlib.sha256(data).digest()
+    if not hmac.compare_digest(existing_digest, incoming_digest):
+        raise BlobIntegrityError(
+            "evidence blob already exists with different content"
+        ) from None
+
+
+def _write_blob_atomically(destination: Path, data: bytes) -> None:
+    """Write *data* to *destination* via a same-directory temp file.
+
+    ``tempfile.mkstemp`` creates the file with mode ``0600`` on POSIX
+    regardless of umask, and the mode is set explicitly as well so a
+    future change of temp-file helper cannot widen it. The data is
+    ``fsync``-ed before :func:`os.link` publishes it; ``link`` is atomic and,
+    unlike ``os.replace``, fails if a concurrent writer created the blob
+    first, so an existing blob is never overwritten. The directory is
+    ``fsync``-ed afterwards on POSIX so the new entry survives a crash. The
+    temp file is always unlinked and any exception propagates unchanged.
+    """
+    fd, tmp_name = tempfile.mkstemp(
+        dir=str(destination.parent),
+        prefix=_BLOB_TMP_PREFIX,
+        suffix=_BLOB_TMP_SUFFIX,
+    )
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            if os.name == "posix":
+                os.fchmod(handle.fileno(), _BLOB_FILE_MODE)
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+        try:
+            os.link(tmp_name, destination)
+        except FileExistsError:
+            _assert_same_blob(destination, data)
+    finally:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+    _fsync_directory(destination.parent)
+
+
+def _fsync_directory(directory: Path) -> None:
+    """Best-effort ``fsync`` of *directory* so a rename into it is durable."""
+    if os.name != "posix":
+        return
+    try:
+        dir_fd = os.open(directory, os.O_RDONLY)
+    except OSError:
+        return
+    try:
+        os.fsync(dir_fd)
+    except OSError:
+        pass
+    finally:
+        os.close(dir_fd)
+
+
 def _assert_safe_destination(destination: Path, protected_paths: frozenset[Path]) -> None:
     # Imported lazily: evidence_storage imports this module at load time.
     from evidence_storage import assert_safe_destination
@@ -429,24 +496,25 @@ class BlobStore:
             When the blob already exists with different content. The existing
             blob is left unchanged and the error names neither blob nor bytes.
         OSError
-            When an I/O error prevents the write.
+            When an I/O error prevents the write. The destination is left
+            as it was: either absent or holding its previous complete blob.
+
+        Notes
+        -----
+        The write is atomic: *data* goes to a temporary file in the same
+        directory, is flushed and ``fsync``-ed, and is then published with a
+        hard link, which fails instead of replacing an existing blob. A crash
+        part-way through never leaves a truncated blob at *relative_name*. On
+        POSIX the blob is created with mode ``0600`` (owner read/write only),
+        whatever the process umask. The temporary file is always removed.
         """
         destination = self._resolve_destination(relative_name)
         _assert_safe_destination(destination, self._config.protected_paths)
         destination.parent.mkdir(parents=True, exist_ok=True)
-        try:
-            blob_file = destination.open("xb")
-        except FileExistsError:
-            # Rewriting identical bytes is a no-op; different bytes never overwrite.
-            existing_digest = _sha256_file(destination)
-            incoming_digest = hashlib.sha256(data).digest()
-            if not hmac.compare_digest(existing_digest, incoming_digest):
-                raise BlobIntegrityError(
-                    "evidence blob already exists with different content"
-                ) from None
+        if destination.exists():
+            _assert_same_blob(destination, data)
         else:
-            with blob_file:
-                blob_file.write(data)
+            _write_blob_atomically(destination, data)
         return destination
 
     def read(self, relative_name: str) -> bytes:

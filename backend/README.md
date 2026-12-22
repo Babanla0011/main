@@ -180,6 +180,10 @@ Rewriting a name with identical bytes is a no-op; different bytes raise
 `BlobIntegrityError` and leave the stored blob unchanged. The conflict error
 does not include the blob name or contents. Existing and incoming content are
 compared using SHA-256 digests and a constant-time digest comparison.
+New blobs are written atomically: bytes go to a temporary file in the same
+directory, are `fsync`-ed, and are published with a hard link that cannot
+replace an existing blob. On POSIX the blob has mode `0600`. A failed write
+leaves no partial blob and no temporary file behind.
 
 ## Chain Indexer Backpressure
 
