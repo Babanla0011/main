@@ -21,7 +21,7 @@ describe('sha256', () => {
   })
 
   it('handles Uint8Array input', () => {
-    const result = sha255(new Uint8Array([1, 2, 3]))
+    const result = sha256(new Uint8Array([1, 2, 3]))
     expect(result).toHaveLength(64)
   })
 })
@@ -70,7 +70,7 @@ describe('canonicalHash', () => {
     //   hashlib.sha256(canonical.encode()).hexdigest()
     const value = { b: 2, a: { d: 4, c: [3, { f: 6, e: 5 }] } }
     expect(canonicalHash(value)).toBe(
-      '4c15c37b2db1a3f5c4e6f7a8b9c0d1e2f3a4b5c6d7e8f90a9b0c1d2e3f4a5b6c'.replace(/^/, ''),
+      '17b797a3863ef78720bc11a2c6afe5b166c355997f20393d84db83e812c52b3a',
     )
   })
 })

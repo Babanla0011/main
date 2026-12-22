@@ -9,6 +9,7 @@ import process from 'node:process'
 import { fileURLToPath } from 'node:url'
 import { StrKey } from '@stellar/stellar-sdk'
 import { asHex32 } from './hashing.js'
+import { isHashOutputFormat, resolveHashOutput } from './cli-helpers.js'
 import { createProofManifest, parseManifest, serializeManifest, MAX_MANIFEST_BYTES } from './manifest.js'
 import { validateMetadata, fileHash, canonicalMetadataHash, type HarpocratesMetadata } from './metadata.js'
 import {
@@ -393,7 +394,7 @@ async function handleHash(flags: Record<string, string>): Promise<void> {
     exit(2, '--file is required for hashing')
   }
 
-  if (outputFormat !== 'text' && outputFormat !== 'json') {
+  if (!isHashOutputFormat(outputFormat)) {
     exit(2, 'invalid --output value: expected "text" or "json"')
   }
 
@@ -414,15 +415,7 @@ async function handleHash(flags: Record<string, string>): Promise<void> {
       bytes = (await stat(filePath)).size
     }
 
-    if (outputFormat === 'json') {
-      printJson({
-        algorithm: 'sha256',
-        digest: hash,
-        bytes,
-      })
-    } else {
-      printText(hash)
-    }
+    printText(resolveHashOutput('sha256', bytes, hash, outputFormat))
   } catch {
     exit(8, 'hashing failed')
   }
