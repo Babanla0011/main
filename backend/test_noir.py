@@ -84,9 +84,9 @@ def test_silent_witness_missing_json_raises():
         noir.generate_silent_witness(VIDEO_HASH, CREDENTIAL, NULLIFIER, runner=FakeRunner(stdout="no json here\n"))
 
 
-def test_silent_witness_timeout_is_forwarded_and_propagates():
+def test_silent_witness_timeout_is_forwarded_and_raises_typed_error():
     runner = FakeRunner(exc=subprocess.TimeoutExpired(cmd="powershell", timeout=3))
-    with pytest.raises(subprocess.TimeoutExpired):
+    with pytest.raises(noir.NoirTimeoutError):
         noir.generate_silent_witness(VIDEO_HASH, CREDENTIAL, NULLIFIER, timeout_seconds=3, runner=runner)
     assert runner.calls[0][1]["timeout"] == 3
 
@@ -117,7 +117,7 @@ def test_aggregation_non_zero_exit_and_missing_json():
         noir.generate_aggregated_proof([VIDEO_HASH], CREDENTIAL, NULLIFIER, runner=FakeRunner(stdout="log only"))
 
 
-def test_aggregation_timeout_propagates():
+def test_aggregation_timeout_raises_typed_error():
     runner = FakeRunner(exc=subprocess.TimeoutExpired(cmd="bash", timeout=1))
-    with pytest.raises(subprocess.TimeoutExpired):
+    with pytest.raises(noir.NoirTimeoutError):
         noir.generate_aggregated_proof([VIDEO_HASH], CREDENTIAL, NULLIFIER, timeout_seconds=1, runner=runner)

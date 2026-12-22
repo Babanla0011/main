@@ -93,6 +93,15 @@ STORAGE_QUOTA_EXHAUSTED = "STORAGE_QUOTA_EXHAUSTED"
 EVIDENCE_CORRUPTED = "EVIDENCE_CORRUPTED"
 """Stored evidence failed cryptographic authentication or digest verification (422)."""
 
+PROOF_TIMEOUT = "PROOF_TIMEOUT"
+"""The proof-generation subprocess exceeded its configured time budget (504)."""
+
+PROOF_GENERATOR_FAILURE = "PROOF_GENERATOR_FAILURE"
+"""The proof-generation subprocess exited with a non-zero status (500)."""
+
+PROOF_MALFORMED_OUTPUT = "PROOF_MALFORMED_OUTPUT"
+"""The proof-generation subprocess produced output that is not valid JSON (500)."""
+
 STORAGE_IO_UNAVAILABLE = "STORAGE_IO_UNAVAILABLE"
 """A non-quota, non-corruption storage I/O error occurred; retryable operational condition (503)."""
 
