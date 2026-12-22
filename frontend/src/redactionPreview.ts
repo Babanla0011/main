@@ -158,6 +158,7 @@ export function buildRedactionPreview(input: RedactionPreviewInput): RedactionPr
 
   // Sanitize file name for display: basename only, strip control chars, bound length.
   const safeName = proof.fileName
+    // eslint-disable-next-line no-control-regex -- intentionally strips control characters from display text
     .replace(/[\u0000-\u001f\u007f]/g, '')
     .split(/[/\\]/)
     .pop()

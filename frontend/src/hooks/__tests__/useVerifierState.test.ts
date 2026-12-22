@@ -88,9 +88,10 @@ describe('useVerifierState', () => {
   })
 
   it('propagates VerifierStateError from malformed reads', async () => {
-    const error = new Error("Invalid verifier state field 'activation_ledger': must be a non-negative integer")
-    ;(error as any).name = 'VerifierStateError'
-    ;(error as any).field = 'activation_ledger'
+    const error = Object.assign(
+      new Error("Invalid verifier state field 'activation_ledger': must be a non-negative integer"),
+      { name: 'VerifierStateError', field: 'activation_ledger' },
+    )
     mockGetVerifierState.mockRejectedValue(error)
 
     const { result } = renderHook(() => useVerifierState())

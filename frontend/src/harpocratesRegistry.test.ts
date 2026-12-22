@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest'
-import { xdrToScVal, scValToNative, nativeToScVal } from '@stellar/stellar-sdk'
+import { nativeToScVal } from '@stellar/stellar-sdk'
 
 const simulateTransaction = vi.fn()
 const getAccount = vi.fn()

@@ -12,6 +12,7 @@ type Props = {
   issuerTrust?: IssuerTrust
 }
 
+// eslint-disable-next-line react-refresh/only-export-components -- shared pure helper exported for unit tests
 export function formatProofExpiry(expiresAt: number | null): string {
   if (expiresAt === 0) return 'Never'
   if (expiresAt === null || !Number.isSafeInteger(expiresAt) || expiresAt < 0) return 'Unavailable'

@@ -65,6 +65,8 @@ npm run lint
 npm run test
 ```
 
+`npm run lint` is blocking in frontend CI; lint errors must be fixed before a PR can merge.
+
 ## 2.3 Backend Workspace
 
 The backend is a Flask/Python service, not an npm workspace. Run its checks

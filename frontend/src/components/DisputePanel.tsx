@@ -60,6 +60,7 @@ export function DisputePanel({
   useEffect(() => {
     let cancelled = false
     if (offline || !proofId || !contractId) {
+      // eslint-disable-next-line react-hooks/set-state-in-effect -- reset derived RPC state when the query becomes inactive
       setOpenDisputeCount(null)
       return
     }

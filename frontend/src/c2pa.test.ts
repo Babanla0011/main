@@ -393,7 +393,7 @@ describe('parseC2paManifest — adversarial', () => {
   })
 
   it('deeply nested structure triggers depth_exceeded', () => {
-    let deep: Record<string, unknown> = {}
+    const deep: Record<string, unknown> = {}
     let cursor = deep
     for (let i = 0; i < 20; i++) {
       cursor['nested'] = {}

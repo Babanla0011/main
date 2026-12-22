@@ -216,6 +216,7 @@ export function StudioView({ wallet, evidence, verification, provenanceRecord }:
 
   useEffect(() => {
     if (selectedTier === 'silent' || !trimmedGrantor) {
+      // eslint-disable-next-line react-hooks/set-state-in-effect -- reset delegation state when the grantor input no longer applies
       setDelegationStatus('idle')
       setDelegationExpiry(null)
       setDelegationError(null)

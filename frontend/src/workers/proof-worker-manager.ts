@@ -327,7 +327,6 @@ export function boundProofWorkerDiagnostic(
     }
   }
 
-  let truncated = false;
   const buildEnvelope = (
     msg: string,
     ctx: Record<string, unknown> | undefined,
@@ -356,9 +355,7 @@ export function boundProofWorkerDiagnostic(
   envelope.byteLength = serializedBytes;
 
   if (serializedBytes > maxBytes) {
-    truncated = true;
     // First drop bulky context while retaining stable stage & error identifiers.
-    context = undefined;
     envelope = buildEnvelope(message, undefined, true, 0);
     serializedBytes = utf8ByteLength(JSON.stringify(envelope));
 
@@ -370,9 +367,9 @@ export function boundProofWorkerDiagnostic(
       message = truncateUtf8(message, messageBudget);
     }
 
-    envelope = buildEnvelope(message, undefined, truncated, 0);
+    envelope = buildEnvelope(message, undefined, true, 0);
     serializedBytes = utf8ByteLength(JSON.stringify(envelope));
-    envelope = buildEnvelope(message, undefined, truncated, serializedBytes);
+    envelope = buildEnvelope(message, undefined, true, serializedBytes);
     serializedBytes = utf8ByteLength(JSON.stringify(envelope));
     envelope.byteLength = serializedBytes;
   }

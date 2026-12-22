@@ -395,7 +395,7 @@ describe('hasIndependentAnchor', () => {
   })
 
   it('handles malformed non-array anchors safely', () => {
-    const att = { ...minimalAttestation, stellarAnchors: null as any, rfc3161Anchors: undefined as any }
+    const att = { ...minimalAttestation, stellarAnchors: null, rfc3161Anchors: undefined } as unknown as TimeAttestation
     expect(hasIndependentAnchor(att)).toBe(false)
   })
 })
@@ -508,7 +508,7 @@ describe('createTimeAttestation', () => {
         riskAssessment: { risk_level: 'none', reasons: [], recommendations: [] },
       }),
     }
-    mockFetch.mockResolvedValueOnce(mockResponse as any)
+    mockFetch.mockResolvedValueOnce(mockResponse as unknown as Response)
 
     const result = await createTimeAttestation(request)
     expect(result.ok).toBe(true)
@@ -528,7 +528,7 @@ describe('createTimeAttestation', () => {
       ok: false,
       json: async () => ({ error: 'Invalid evidence digest' }),
     }
-    mockFetch.mockResolvedValueOnce(mockResponse as any)
+    mockFetch.mockResolvedValueOnce(mockResponse as unknown as Response)
 
     await expect(createTimeAttestation(request)).rejects.toThrow('Invalid evidence digest')
   })
@@ -538,7 +538,7 @@ describe('createTimeAttestation', () => {
       ok: false,
       json: async () => ({}),
     }
-    mockFetch.mockResolvedValueOnce(mockResponse as any)
+    mockFetch.mockResolvedValueOnce(mockResponse as unknown as Response)
 
     await expect(createTimeAttestation(request)).rejects.toThrow('Failed to create time attestation')
   })
@@ -548,7 +548,7 @@ describe('createTimeAttestation', () => {
       ok: false,
       json: async () => { throw new Error('Invalid JSON') },
     }
-    mockFetch.mockResolvedValueOnce(mockResponse as any)
+    mockFetch.mockResolvedValueOnce(mockResponse as unknown as Response)
 
     await expect(createTimeAttestation(request)).rejects.toThrow('Unknown error')
   })
@@ -558,7 +558,7 @@ describe('createTimeAttestation', () => {
       ok: true,
       json: async () => ({ ok: true, timeAttestation: minimalAttestation, riskAssessment: { risk_level: 'low', reasons: [], recommendations: [] } }),
     }
-    mockFetch.mockResolvedValueOnce(mockResponse as any)
+    mockFetch.mockResolvedValueOnce(mockResponse as unknown as Response)
 
     await createTimeAttestation({ evidenceDigest: EVIDENCE_DIGEST })
     const call = mockFetch.mock.calls[0]
@@ -586,7 +586,7 @@ describe('anchorTimeAttestation', () => {
         riskAssessment: { risk_level: 'none', reasons: [], recommendations: [] },
       }),
     }
-    mockFetch.mockResolvedValueOnce(mockResponse as any)
+    mockFetch.mockResolvedValueOnce(mockResponse as unknown as Response)
 
     const result = await anchorTimeAttestation(request)
     expect(result.ok).toBe(true)
@@ -619,7 +619,7 @@ describe('anchorTimeAttestation', () => {
         riskAssessment: { risk_level: 'none', reasons: [], recommendations: [] },
       }),
     }
-    mockFetch.mockResolvedValueOnce(mockResponse as any)
+    mockFetch.mockResolvedValueOnce(mockResponse as unknown as Response)
 
     const result = await anchorTimeAttestation(req)
     expect(result.ok).toBe(true)
@@ -631,7 +631,7 @@ describe('anchorTimeAttestation', () => {
       ok: false,
       json: async () => ({ error: 'Anchoring failed' }),
     }
-    mockFetch.mockResolvedValueOnce(mockResponse as any)
+    mockFetch.mockResolvedValueOnce(mockResponse as unknown as Response)
 
     await expect(anchorTimeAttestation(request)).rejects.toThrow('Anchoring failed')
   })
@@ -641,7 +641,7 @@ describe('anchorTimeAttestation', () => {
       ok: false,
       json: async () => { throw new Error('bad') },
     }
-    mockFetch.mockResolvedValueOnce(mockResponse as any)
+    mockFetch.mockResolvedValueOnce(mockResponse as unknown as Response)
 
     await expect(anchorTimeAttestation(request)).rejects.toThrow('Unknown error')
   })
@@ -662,7 +662,7 @@ describe('validateTimeAttestation', () => {
         riskAssessment: { risk_level: 'none', reasons: ['All time sources align'], recommendations: ['Looks good'] },
       }),
     }
-    mockFetch.mockResolvedValueOnce(mockResponse as any)
+    mockFetch.mockResolvedValueOnce(mockResponse as unknown as Response)
 
     const result = await validateTimeAttestation(request)
     expect(result.ok).toBe(true)
@@ -687,7 +687,7 @@ describe('validateTimeAttestation', () => {
         riskAssessment: { risk_level: 'high', reasons: ['Invalid attestation'], recommendations: ['Reject'] },
       }),
     }
-    mockFetch.mockResolvedValueOnce(mockResponse as any)
+    mockFetch.mockResolvedValueOnce(mockResponse as unknown as Response)
 
     const result = await validateTimeAttestation(request)
     expect(result.ok).toBe(false)
@@ -700,7 +700,7 @@ describe('validateTimeAttestation', () => {
       ok: false,
       json: async () => ({ error: 'Validation service unavailable' }),
     }
-    mockFetch.mockResolvedValueOnce(mockResponse as any)
+    mockFetch.mockResolvedValueOnce(mockResponse as unknown as Response)
 
     await expect(validateTimeAttestation(request)).rejects.toThrow('Validation service unavailable')
   })
@@ -753,8 +753,8 @@ describe('Backdating risk display logic', () => {
     malformedInputs.forEach(input => {
       try {
         // These operations should either work with safe defaults or throw typed Errors
-        hasIndependentAnchor(input as any)
-        summarizeTimeSources(input as any)
+        hasIndependentAnchor(input as unknown as TimeAttestation)
+        summarizeTimeSources(input as unknown as TimeAttestation)
       } catch (err) {
         expect(err).toBeInstanceOf(Error)
         expect(typeof err.message).toBe('string')

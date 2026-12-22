@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest'
-import { xdrToScVal, scValToNative, nativeToScVal, rpc } from '@stellar/stellar-sdk'
+import { nativeToScVal, rpc } from '@stellar/stellar-sdk'
 
 const simulateTransaction = vi.fn()
 const getAccount = vi.fn()
@@ -36,7 +36,7 @@ vi.mock('@stellar/freighter-api', async () => {
   }
 })
 
-const { getVerifierState, VerifierStateError } = await import('../harpocratesRegistry')
+const { getVerifierState } = await import('../harpocratesRegistry')
 
 const CONTRACT_ID = 'CCAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA'
 const SOURCE = 'G' + 'A'.repeat(55)
