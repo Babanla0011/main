@@ -37,6 +37,41 @@ export interface CheckpointEnvelope {
   ct: string
 }
 
+const SALT_HEX_LENGTH = 32 // 16 bytes
+const IV_HEX_LENGTH = 24 // 12 bytes
+const AES_GCM_TAG_HEX_LENGTH = 32 // 16-byte authentication tag
+const HEX_PATTERN = /^[0-9a-f]*$/
+
+function isHexOfLength(value: unknown, length: number): value is string {
+  return typeof value === 'string' && value.length === length && HEX_PATTERN.test(value)
+}
+
+/**
+ * Structural check on the stored envelope before any key derivation. Rejects
+ * non-object JSON (`null`, arrays, numbers), unsupported versions and salt, iv
+ * or ciphertext fields that are not lowercase hex of the expected size.
+ */
+function isValidEnvelope(value: unknown): value is CheckpointEnvelope {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return false
+  const env = value as Record<string, unknown>
+  if (env.v !== CHECKPOINT_VERSION) return false
+  if (!isHexOfLength(env.salt, SALT_HEX_LENGTH)) return false
+  if (!isHexOfLength(env.iv, IV_HEX_LENGTH)) return false
+  return (
+    typeof env.ct === 'string' &&
+    env.ct.length > AES_GCM_TAG_HEX_LENGTH &&
+    env.ct.length % 2 === 0 &&
+    HEX_PATTERN.test(env.ct)
+  )
+}
+
+/** The decrypted payload must be an object whose `updatedAt` is a finite number. */
+function isValidState(value: unknown): value is EvidenceStateData {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return false
+  const updatedAt = (value as Record<string, unknown>).updatedAt
+  return typeof updatedAt === 'number' && Number.isFinite(updatedAt)
+}
+
 function bufToHex(buffer: ArrayBuffer): string {
   return [...new Uint8Array(buffer)].map((b) => b.toString(16).padStart(2, '0')).join('')
 }
@@ -108,26 +143,36 @@ export class CheckpointStorage {
     const stored = safeLocalStorage.getItem(CHECKPOINT_STORAGE_KEY)
     if (!stored) return null
 
-    let envelope: CheckpointEnvelope
+    let parsed: unknown
     try {
-      envelope = JSON.parse(stored)
+      parsed = JSON.parse(stored)
     } catch {
       this.clear()
       throw new Error('Checkpoint corrupted')
     }
 
-    if (envelope.v !== CHECKPOINT_VERSION) {
-      this.clear()
-      throw new Error(`Unsupported checkpoint version: ${envelope.v}`)
+    if (typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed)) {
+      const version = (parsed as Record<string, unknown>).v
+      if (version !== CHECKPOINT_VERSION) {
+        this.clear()
+        throw new Error(`Unsupported checkpoint version: ${String(version)}`)
+      }
     }
+
+    if (!isValidEnvelope(parsed)) {
+      this.clear()
+      throw new Error('Checkpoint corrupted')
+    }
+    const envelope = parsed
 
     const salt = hexToBuf(envelope.salt)
     const iv = hexToBuf(envelope.iv)
     const ct = hexToBuf(envelope.ct)
 
+    let pt: ArrayBuffer
     try {
       const key = await deriveKey(password, salt as unknown as ArrayBuffer)
-      const pt = await crypto.subtle.decrypt(
+      pt = await crypto.subtle.decrypt(
         {
           name: 'AES-GCM',
           iv: iv as unknown as ArrayBuffer,
@@ -135,19 +180,30 @@ export class CheckpointStorage {
         key,
         ct as unknown as ArrayBuffer
       )
-
-      const dec = new TextDecoder()
-      const state = JSON.parse(dec.decode(pt)) as EvidenceStateData
-
-      if (Date.now() - state.updatedAt > maxAgeMs) {
-        this.clear()
-        return null // Expired
-      }
-
-      return state
     } catch (error) {
       throw new Error('Invalid checkpoint password', { cause: error })
     }
+
+    // AES-GCM authenticated the plaintext, so a malformed payload here means the
+    // checkpoint was written in an unexpected shape, not that the password is wrong.
+    let state: unknown
+    try {
+      state = JSON.parse(new TextDecoder().decode(pt))
+    } catch {
+      this.clear()
+      throw new Error('Checkpoint corrupted')
+    }
+    if (!isValidState(state)) {
+      this.clear()
+      throw new Error('Checkpoint corrupted')
+    }
+
+    if (Date.now() - state.updatedAt > maxAgeMs) {
+      this.clear()
+      return null // Expired
+    }
+
+    return state
   }
 
   static clear(): void {
