@@ -14,7 +14,12 @@ import pytest
 
 from analytics.analytics_engine import RequestContext
 from analytics.metrics_collector import AnalyticsOperationalMetrics, MetricDomain
-from analytics.middleware import AnalyticsMiddleware, _DEFAULT_EXCLUDED_PATHS
+from analytics.middleware import (
+    AnalyticsMiddleware,
+    HTTP_PROGRESS_DOMAIN,
+    HTTP_REQUEST_COMPLETED_OP,
+    _DEFAULT_EXCLUDED_PATHS,
+)
 
 
 # ---------------------------------------------------------------------------
@@ -195,11 +200,12 @@ class TestStatusCapture:
         snap = engine.metrics.snapshot()
         assert snap["counters"][f"{MetricDomain.ANALYTICS}:request_total"] == 1
         assert snap["counters"][f"{MetricDomain.ANALYTICS}:{expected_bucket}"] == 1
-        assert snap["counters"][f"{MetricDomain.PROGRESS}:rpc_completed"] == 1
+        assert snap["counters"][f"{MetricDomain.PROGRESS}:{HTTP_REQUEST_COMPLETED_OP}"] == 1
+        assert f"{MetricDomain.PROGRESS}:rpc_completed" not in snap["counters"]
         assert snap["gauges"][f"{MetricDomain.ANALYTICS}:request_duration_seconds"] >= 0.0
         assert snap["progress_ticks"] == 1
         assert len(engine.progress_calls) == 1
-        assert engine.progress_calls[0][:2] == ("network", "rpc_completed")
+        assert engine.progress_calls[0][:2] == (HTTP_PROGRESS_DOMAIN, HTTP_REQUEST_COMPLETED_OP)
 
     @pytest.mark.parametrize("bad_status", ["MALFORMED", "", None])
     def test_malformed_or_missing_status_defaults_to_zero(self, bad_status: Any) -> None:
@@ -433,3 +439,83 @@ class TestContextPrivacy:
         assert ctx.account_id_tag is None
         assert ctx.session_id_tag is None
         assert ctx.method == "GET"
+
+
+# ---------------------------------------------------------------------------
+# Monotonic duration measurement & HTTP vs RPC progress separation
+# ---------------------------------------------------------------------------
+
+
+class TestMonotonicDurationAndHttpProgress:
+    def test_duration_uses_monotonic_clock_when_wall_clock_jumps_backwards(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        engine = _FakeEngine()
+        monotonic_values = iter([100.0, 100.25])
+        wall_values = iter([2000.0, 1500.0])  # backwards wall-clock jump
+
+        monkeypatch.setattr("analytics.middleware.time.monotonic", lambda: next(monotonic_values))
+        monkeypatch.setattr("analytics.middleware.time.time", lambda: next(wall_values))
+
+        def app(environ: dict, start_response: Callable[..., Any]) -> Iterable[bytes]:
+            start_response("200 OK", [])
+            return [b"ok"]
+
+        mw = _RecordingMiddleware(app=app, engine=engine)
+        start_response, _ = _make_start_response()
+
+        assert list(mw(_make_environ(path="/api/v1/status"), start_response)) == [b"ok"]
+        assert len(mw.recorded_calls) == 1
+        assert mw.recorded_calls[0]["duration_seconds"] == pytest.approx(0.25)
+
+        snap = engine.metrics.snapshot()
+        assert snap["gauges"][f"{MetricDomain.ANALYTICS}:request_duration_seconds"] == pytest.approx(0.25)
+        assert snap["counters"][f"{MetricDomain.PROGRESS}:{HTTP_REQUEST_COMPLETED_OP}"] == 1
+        assert f"{MetricDomain.PROGRESS}:rpc_completed" not in snap["counters"]
+
+    def test_exception_path_uses_monotonic_clock_and_http_progress_operation(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        engine = _FakeEngine()
+        monotonic_values = iter([50.0, 50.15])
+        wall_values = iter([3000.0, 2500.0])  # backwards wall-clock jump
+
+        monkeypatch.setattr("analytics.middleware.time.monotonic", lambda: next(monotonic_values))
+        monkeypatch.setattr("analytics.middleware.time.time", lambda: next(wall_values))
+
+        def failing_app(environ: dict, start_response: Callable[..., Any]) -> Iterable[bytes]:
+            raise RuntimeError("boom")
+
+        mw = _RecordingMiddleware(app=failing_app, engine=engine)
+        start_response, _ = _make_start_response()
+
+        with pytest.raises(RuntimeError, match="boom"):
+            mw(_make_environ(path="/api/v1/fail"), start_response)
+
+        assert len(mw.recorded_calls) == 1
+        assert mw.recorded_calls[0]["duration_seconds"] == pytest.approx(0.15)
+        assert engine.progress_calls[0][:2] == (HTTP_PROGRESS_DOMAIN, HTTP_REQUEST_COMPLETED_OP)
+
+        snap = engine.metrics.snapshot()
+        assert snap["counters"][f"{MetricDomain.PROGRESS}:{HTTP_REQUEST_COMPLETED_OP}"] == 1
+        assert f"{MetricDomain.PROGRESS}:rpc_completed" not in snap["counters"]
+
+    def test_http_requests_do_not_increment_rpc_completed_counter(self) -> None:
+        engine = _FakeEngine()
+
+        def app(environ: dict, start_response: Callable[..., Any]) -> Iterable[bytes]:
+            start_response("200 OK", [])
+            return [b"ok"]
+
+        mw = _RecordingMiddleware(app=app, engine=engine)
+        for _ in range(3):
+            sr, _ = _make_start_response()
+            assert list(mw(_make_environ(path="/api/v1/ping"), sr)) == [b"ok"]
+
+        # Explicit RPC progress ticks remain tracked independently
+        engine.metrics.progress_tick("network", "rpc_completed")
+
+        snap = engine.metrics.snapshot()
+        assert snap["counters"][f"{MetricDomain.PROGRESS}:{HTTP_REQUEST_COMPLETED_OP}"] == 3
+        assert snap["counters"][f"{MetricDomain.PROGRESS}:rpc_completed"] == 1
+        assert snap["progress_ticks"] == 4
