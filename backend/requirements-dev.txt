@@ -1,4 +1,4 @@
 hypothesis==6.128.0
 -r requirements.txt
-pytest>=8.0
+pytest>=9.2.0
 pytest-cov>=7.1.0
