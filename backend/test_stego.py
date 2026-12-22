@@ -20,6 +20,9 @@ from metadata_errors import (
 )
 from metrics import collector as metrics_collector
 from stego import (
+    DEFAULT_STEGO_CPU_LIMIT_SECONDS,
+    DEFAULT_STEGO_MEMORY_LIMIT_BYTES,
+    DEFAULT_STEGO_POOL_MAX_WORKERS,
     MAX_EXTRACT_SCAN_FRAMES,
     MAX_VIDEO_FRAME_PIXELS,
     StegoError,
@@ -31,6 +34,7 @@ from stego import (
     _embed_metadata_process,
     _extract_border_bits_from_frame,
     _extract_metadata_process,
+    _get_stego_pool,
     _init_stego_worker,
     _probe_video,
     _reset_stego_pool,
@@ -439,6 +443,81 @@ class SteganographyTest(unittest.TestCase):
         # Stopped immediately upon seeing the first frame past the cap.
         self.assertEqual(read_spy.call_count, cap + 1)
         self.assertEqual(MAX_EXTRACT_SCAN_FRAMES, 240)
+
+
+    def test_pool_factory_applies_configured_limits_and_worker_count(self) -> None:
+        """_get_stego_pool must pass memory/CPU limits and max_workers to the executor.
+
+        A duplicate or shadowing definition that drops these arguments would
+        cause this test to fail, surfacing the regression immediately.
+        """
+        from concurrent.futures import ProcessPoolExecutor
+
+        created: list[dict] = []
+        original_executor = ProcessPoolExecutor
+
+        class CapturingExecutor(original_executor):
+            def __init__(self, *args, **kwargs):
+                created.append({"args": args, "kwargs": kwargs})
+                # Do not actually spawn workers in the test process.
+                super().__init__(max_workers=1)
+
+        _reset_stego_pool()
+        with patch("stego.ProcessPoolExecutor", CapturingExecutor):
+            pool = _get_stego_pool()
+            pool.shutdown(wait=False)
+
+        self.assertEqual(len(created), 1, "expected exactly one pool to be created")
+        kwargs = created[0]["kwargs"]
+
+        self.assertEqual(
+            kwargs.get("max_workers"),
+            DEFAULT_STEGO_POOL_MAX_WORKERS,
+            f"max_workers should be {DEFAULT_STEGO_POOL_MAX_WORKERS}, got {kwargs.get('max_workers')}",
+        )
+        self.assertEqual(
+            kwargs.get("initializer"),
+            _init_stego_worker,
+            "pool initializer must be _init_stego_worker so OS rlimits are applied",
+        )
+        initargs = kwargs.get("initargs", ())
+        self.assertEqual(len(initargs), 2, "initargs must supply (memory_limit_bytes, cpu_limit_seconds)")
+        mem_arg, cpu_arg = initargs
+        self.assertEqual(
+            mem_arg,
+            DEFAULT_STEGO_MEMORY_LIMIT_BYTES,
+            f"memory limit arg should be {DEFAULT_STEGO_MEMORY_LIMIT_BYTES}, got {mem_arg}",
+        )
+        self.assertEqual(
+            cpu_arg,
+            DEFAULT_STEGO_CPU_LIMIT_SECONDS,
+            f"CPU limit arg should be {DEFAULT_STEGO_CPU_LIMIT_SECONDS}, got {cpu_arg}",
+        )
+        _reset_stego_pool()
+
+    def test_pool_factory_accepts_explicit_limit_overrides(self) -> None:
+        """Explicit memory/cpu args to _get_stego_pool must reach the initializer."""
+        from concurrent.futures import ProcessPoolExecutor
+
+        created: list[dict] = []
+        original_executor = ProcessPoolExecutor
+
+        class CapturingExecutor(original_executor):
+            def __init__(self, *args, **kwargs):
+                created.append({"kwargs": kwargs})
+                super().__init__(max_workers=1)
+
+        custom_mem = 128 * 1024 * 1024
+        custom_cpu = 10
+
+        _reset_stego_pool()
+        with patch("stego.ProcessPoolExecutor", CapturingExecutor):
+            pool = _get_stego_pool(memory_limit_bytes=custom_mem, cpu_limit_seconds=custom_cpu)
+            pool.shutdown(wait=False)
+
+        initargs = created[0]["kwargs"].get("initargs", ())
+        self.assertEqual(initargs, (custom_mem, custom_cpu))
+        _reset_stego_pool()
 
 
 if __name__ == "__main__":

@@ -73,6 +73,18 @@ Run the Vitest and React Testing Library suite:
 npm test
 ```
 
+## Canonical Manifest Serialization
+
+`serializeManifest` uses the shared canonical JSON encoding pinned by
+`devx/fixtures/canonical-json/vectors.json`: recursively sorted object keys,
+compact separators, ASCII-only escaping, lowercase top-level
+`sourceHash`/`proofId` hex digests, and rejection of non-finite numbers. Run the
+shared vectors with:
+
+```powershell
+npm test -- src/canonicalJson.vectors.test.ts
+```
+
 ## Batch Verification & Preflight Report
 
 The Batch Verification Workspace supports high-throughput verification of evidence files

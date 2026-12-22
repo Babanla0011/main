@@ -138,6 +138,14 @@ can still be sensitive in context; restrict receipt access accordingly.
 Manifest v2 adds `verifierScope` and `epoch`, matching the frontend. V1 input
 remains readable, without silently upgrading its version.
 
+`canonicalJson`, `canonicalHash`, `canonicalMetadataHash` and
+`serializeManifest` share one canonical JSON encoding with the backend and
+frontend: recursively sorted object keys, compact separators, ASCII-only
+escaping, lowercase top-level `sourceHash`/`proofId` hex digests, and rejection
+of non-finite numbers. The cross-workspace contract is pinned by
+`devx/fixtures/canonical-json/vectors.json`; run it from `cli/` with
+`npm test -- test/canonical-json-vectors.test.ts`.
+
 Unknown optional manifest extensions are preserved during normalization. An
 extension is carried through verbatim (round-trip compatible) under its
 original key and never alters the critical statement identity fields used for
