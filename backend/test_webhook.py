@@ -1,6 +1,9 @@
 import hashlib
 import hmac
 import json
+import logging
+import threading
+import time
 import urllib.error
 from pathlib import Path
 from unittest import mock
@@ -9,12 +12,19 @@ import pytest
 
 from fetch_external import FetchResult
 from webhook import (
+    DEAD_LETTER_LIST_MAX_LIMIT,
+    DEAD_LETTER_REQUEUE_MAX_BATCH,
     MAX_RETRIES,
     RETRY_BACKOFF_SECONDS,
+    RETRY_JITTER_FRACTION,
+    WebhookWorker,
     compute_lease_duration,
+    compute_retry_delay,
     dispatch_webhook,
     lease_deliveries,
+    list_dead_lettered_deliveries,
     queue_webhook_deliveries,
+    requeue_dead_lettered_deliveries,
     sign_payload,
     update_delivery_status,
     validate_event_types,
@@ -406,3 +416,300 @@ def test_update_delivery_status_rejects_missing_lease_token(bad_token):
 
     assert updated is False
     cursor.execute.assert_not_called()
+
+
+def test_compute_retry_delay_applies_bounded_jitter():
+    assert RETRY_JITTER_FRACTION == pytest.approx(0.2)
+    assert compute_retry_delay(0, random_func=lambda: 0.0) == pytest.approx(8.0)
+    assert compute_retry_delay(0, random_func=lambda: 0.5) == pytest.approx(10.0)
+    assert compute_retry_delay(0, random_func=lambda: 1.0) == pytest.approx(12.0)
+
+    # Distinct random draws break lockstep retries for the same attempt
+    d1 = compute_retry_delay(1, random_func=lambda: 0.1)
+    d2 = compute_retry_delay(1, random_func=lambda: 0.9)
+    assert d1 != d2
+    assert 48.0 <= d1 <= 72.0
+    assert 48.0 <= d2 <= 72.0
+
+
+def test_compute_retry_delay_preserves_maximum_delay_cap():
+    max_delay = float(RETRY_BACKOFF_SECONDS[-1])
+    # Final backoff entry (86400s) must never exceed max_delay even at sample=1.0
+    assert compute_retry_delay(len(RETRY_BACKOFF_SECONDS) - 1, random_func=lambda: 1.0) == pytest.approx(max_delay)
+    assert compute_retry_delay(len(RETRY_BACKOFF_SECONDS) + 5, random_func=lambda: 1.0) == pytest.approx(max_delay)
+    assert compute_retry_delay(len(RETRY_BACKOFF_SECONDS) - 1, random_func=lambda: 0.0) == pytest.approx(
+        max_delay * (1.0 - RETRY_JITTER_FRACTION)
+    )
+
+
+def test_compute_retry_delay_zero_jitter_matches_base_schedule():
+    def _fail_rng():
+        raise AssertionError("random_func should not be called when jitter_fraction is 0")
+
+    for idx, base in enumerate(RETRY_BACKOFF_SECONDS):
+        assert compute_retry_delay(idx, jitter_fraction=0.0, random_func=_fail_rng) == pytest.approx(float(base))
+
+
+def test_compute_retry_delay_clamps_out_of_range_random_samples():
+    assert compute_retry_delay(0, random_func=lambda: -0.5) == pytest.approx(8.0)
+    assert compute_retry_delay(0, random_func=lambda: 1.5) == pytest.approx(12.0)
+
+
+@pytest.mark.parametrize("bad_jitter", [-0.1, 1.1, float("nan"), float("inf"), True])
+def test_compute_retry_delay_rejects_invalid_jitter_fraction(bad_jitter):
+    with pytest.raises(ValueError, match="jitter_fraction"):
+        compute_retry_delay(0, jitter_fraction=bad_jitter, random_func=lambda: 0.5)
+
+
+@pytest.mark.parametrize("bad_sample", [float("nan"), float("inf"), float("-inf")])
+def test_compute_retry_delay_rejects_non_finite_random_sample(bad_sample):
+    with pytest.raises(ValueError, match="random_func"):
+        compute_retry_delay(0, random_func=lambda: bad_sample)
+
+
+def test_update_delivery_status_uses_jittered_delay_and_preserves_dead_letter():
+    connection, cursor, context = _queue_connection(None)
+    cursor.rowcount = 1
+
+    with mock.patch("webhook.database_url", return_value="postgresql://test"), \
+            mock.patch("webhook.get_connection", return_value=context):
+        updated = update_delivery_status(
+            11,
+            False,
+            500,
+            0,
+            lease_token="tok-1",
+            random_func=lambda: 0.0,
+        )
+
+    assert updated is True
+    _sql, params = cursor.execute.call_args.args
+    status, new_retry_count, next_retry_at, status_code, now, delivery_id, lease_token = params
+    assert status == "failed"
+    assert new_retry_count == 1
+    assert status_code == 500
+    assert (next_retry_at - now).total_seconds() == pytest.approx(8.0)
+    assert (delivery_id, lease_token) == (11, "tok-1")
+
+    # Dead-letter threshold remains unchanged at MAX_RETRIES
+    cursor.reset_mock()
+    with mock.patch("webhook.database_url", return_value="postgresql://test"), \
+            mock.patch("webhook.get_connection", return_value=context):
+        updated = update_delivery_status(
+            11,
+            False,
+            500,
+            MAX_RETRIES,
+            lease_token="tok-2",
+            random_func=lambda: 0.5,
+        )
+
+    assert updated is True
+    _sql, params = cursor.execute.call_args.args
+    status, new_retry_count, next_retry_at, _status_code, now, _delivery_id, _lease_token = params
+    assert status == "dead_letter"
+    assert new_retry_count == MAX_RETRIES
+    assert next_retry_at == now
+
+
+# --- dead-letter inspection and requeue ------------------------------------
+
+
+def _db_connection(rows):
+    cursor = mock.MagicMock()
+    cursor.fetchall.return_value = rows
+
+    cursor_context = mock.MagicMock()
+    cursor_context.__enter__.return_value = cursor
+
+    connection = mock.MagicMock()
+    connection.cursor.return_value = cursor_context
+
+    connection_context = mock.MagicMock()
+    connection_context.__enter__.return_value = connection
+
+    return connection, cursor, connection_context
+
+
+def test_list_dead_lettered_deliveries_projects_only_safe_fields():
+    rows = [
+        {
+            "id": 7,
+            "subscription_id": 2,
+            "event_id": 9,
+            "retry_count": MAX_RETRIES,
+            "last_response_code": 503,
+            "created_at": None,
+            "updated_at": None,
+        }
+    ]
+    _connection, cursor, context = _db_connection(rows)
+
+    with mock.patch("webhook.database_url", return_value="postgresql://test"), \
+            mock.patch("webhook.get_connection", return_value=context):
+        result = list_dead_lettered_deliveries(limit=10)
+
+    assert result == [
+        {
+            "delivery_id": 7,
+            "subscription_id": 2,
+            "event_id": 9,
+            "attempts": MAX_RETRIES + 1,
+            "last_status_code": 503,
+            "created_at": None,
+            "updated_at": None,
+        }
+    ]
+    sql = cursor.execute.call_args.args[0].lower()
+    for forbidden in ("url", "secret", "payload", "metadata"):
+        assert forbidden not in sql
+    assert cursor.execute.call_args.args[1] == ("dead_letter", 10)
+
+
+def test_list_dead_lettered_deliveries_clamps_limit():
+    _connection, cursor, context = _db_connection([])
+
+    with mock.patch("webhook.database_url", return_value="postgresql://test"), \
+            mock.patch("webhook.get_connection", return_value=context):
+        assert list_dead_lettered_deliveries(limit=DEAD_LETTER_LIST_MAX_LIMIT + 500) == []
+
+    assert cursor.execute.call_args.args[1] == ("dead_letter", DEAD_LETTER_LIST_MAX_LIMIT)
+
+
+def test_requeue_dead_lettered_moves_only_matching_rows():
+    _connection, cursor, context = _db_connection([{"id": 7}])
+
+    with mock.patch("webhook.database_url", return_value="postgresql://test"), \
+            mock.patch("webhook.get_connection", return_value=context):
+        result = requeue_dead_lettered_deliveries([8, 7])
+
+    assert result == {
+        "requested": [7, 8],
+        "requeued": [7],
+        "skipped": [8],
+        "dry_run": False,
+    }
+    sql = cursor.execute.call_args.args[0].lower()
+    assert "update webhook_deliveries" in sql
+    assert "retry_count = 0" in sql
+    assert "lease_token = null" in sql
+    assert cursor.execute.call_args.args[1] == ("dead_letter", [7, 8])
+    context.__enter__.return_value.commit.assert_called_once()
+
+
+def test_requeue_dead_lettered_dry_run_does_not_write():
+    _connection, cursor, context = _db_connection([{"id": 7}])
+
+    with mock.patch("webhook.database_url", return_value="postgresql://test"), \
+            mock.patch("webhook.get_connection", return_value=context):
+        result = requeue_dead_lettered_deliveries([7, 9], dry_run=True)
+
+    assert result == {
+        "requested": [7, 9],
+        "requeued": [7],
+        "skipped": [9],
+        "dry_run": True,
+    }
+    sql = cursor.execute.call_args.args[0].lower().strip()
+    assert sql.startswith("select")
+    assert "update" not in sql
+    context.__enter__.return_value.commit.assert_not_called()
+
+
+def test_requeue_dead_lettered_rejects_oversized_batch():
+    with mock.patch("webhook.database_url", return_value="postgresql://test"):
+        with pytest.raises(ValueError):
+            requeue_dead_lettered_deliveries(
+                list(range(1, DEAD_LETTER_REQUEUE_MAX_BATCH + 2))
+            )
+
+
+def test_requeue_dead_lettered_empty_ids_is_noop():
+    assert requeue_dead_lettered_deliveries([]) == {
+        "requested": [],
+        "requeued": [],
+        "skipped": [],
+        "dry_run": False,
+    }
+
+
+def _wait_until(predicate, timeout=1.0):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if predicate():
+            return True
+        time.sleep(0.01)
+    return predicate()
+
+
+def test_webhook_worker_stop_wakes_poll_wait_promptly():
+    lease_called = threading.Event()
+
+    def fake_lease(**_kwargs):
+        lease_called.set()
+        return []
+
+    worker = WebhookWorker(poll_interval=30)
+    with mock.patch("webhook.lease_deliveries", side_effect=fake_lease):
+        worker.start()
+        assert lease_called.wait(1)
+        # Let the worker enter the poll wait before stopping it.
+        time.sleep(0.05)
+
+        started_at = time.monotonic()
+        worker.stop()
+        worker.join(timeout=1)
+        elapsed = time.monotonic() - started_at
+
+    assert not worker.is_alive()
+    assert elapsed < 0.5
+
+
+def test_webhook_worker_logs_sanitized_loop_failure_and_stops(caplog):
+    lease_called = threading.Event()
+
+    def fake_lease(**_kwargs):
+        lease_called.set()
+        raise RuntimeError("dispatcher failed token=top-secret-value at /private/path")
+
+    worker = WebhookWorker(poll_interval=30)
+    with (
+        mock.patch("webhook.lease_deliveries", side_effect=fake_lease),
+        caplog.at_level(logging.ERROR, logger="harpocrates.webhook"),
+    ):
+        worker.start()
+        assert lease_called.wait(1)
+        assert _wait_until(
+            lambda: any(
+                "Error in webhook dispatcher" in record.getMessage()
+                for record in caplog.records
+            )
+        )
+
+        worker.stop()
+        worker.join(timeout=1)
+
+    assert not worker.is_alive()
+    messages = [
+        record.getMessage()
+        for record in caplog.records
+        if "Error in webhook dispatcher" in record.getMessage()
+    ]
+    assert len(messages) == 1
+    assert "RuntimeError" in messages[0]
+    assert "top-secret-value" not in messages[0]
+    assert "/private/path" not in messages[0]
+    assert "[redacted]" in messages[0]
+
+
+def test_webhook_worker_stopped_before_start_does_not_poll():
+    worker = WebhookWorker(poll_interval=30)
+    worker.stop()
+
+    with mock.patch("webhook.lease_deliveries") as mock_lease:
+        worker.start()
+        worker.join(timeout=1)
+
+    assert not worker.is_alive()
+    mock_lease.assert_not_called()
+    assert worker.running is False

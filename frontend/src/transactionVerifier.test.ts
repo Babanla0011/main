@@ -325,4 +325,115 @@ describe('pollTransactionStatus', () => {
     // Should only make 2 attempts (first at 0ms, second at ~100ms)
     expect(getTransaction).toHaveBeenCalledTimes(2)
   })
+
+  it('rejects immediately with AbortError when signal is already aborted', async () => {
+    const getTransaction = vi.fn().mockResolvedValue({
+      status: rpc.Api.GetTransactionStatus.NOT_FOUND,
+      txHash: 'poll-pre-aborted',
+    })
+    const server = { getTransaction } as unknown as rpc.Server
+    const controller = new AbortController()
+    controller.abort()
+
+    await expect(
+      pollTransactionStatus('poll-pre-aborted', undefined, {
+        maxAttempts: 5,
+        intervalMs: 1000,
+        timeoutMs: 0,
+        server,
+        signal: controller.signal,
+      }),
+    ).rejects.toMatchObject({ name: 'AbortError' })
+
+    expect(getTransaction).toHaveBeenCalledTimes(0)
+  })
+
+  it('stops polling and cancels pending sleep immediately on abort', async () => {
+    const controller = new AbortController()
+    const getTransaction = vi.fn().mockImplementation(async () => {
+      setTimeout(() => controller.abort(), 10)
+      return {
+        status: rpc.Api.GetTransactionStatus.NOT_FOUND,
+        txHash: 'poll-abort-sleep',
+      }
+    })
+    const server = { getTransaction } as unknown as rpc.Server
+
+    const start = Date.now()
+    await expect(
+      pollTransactionStatus('poll-abort-sleep', undefined, {
+        maxAttempts: 5,
+        intervalMs: 10000,
+        timeoutMs: 30000,
+        server,
+        signal: controller.signal,
+      }),
+    ).rejects.toMatchObject({ name: 'AbortError' })
+    const elapsed = Date.now() - start
+
+    expect(elapsed).toBeLessThan(1000)
+    expect(getTransaction).toHaveBeenCalledTimes(1)
+  })
+
+  it('rejects with AbortError if aborted during an in-flight RPC call', async () => {
+    const controller = new AbortController()
+    const getTransaction = vi.fn().mockImplementation(async () => {
+      controller.abort()
+      return {
+        status: rpc.Api.GetTransactionStatus.NOT_FOUND,
+        txHash: 'poll-abort-inflight',
+      }
+    })
+    const server = { getTransaction } as unknown as rpc.Server
+
+    await expect(
+      pollTransactionStatus('poll-abort-inflight', undefined, {
+        maxAttempts: 5,
+        intervalMs: 10000,
+        timeoutMs: 30000,
+        server,
+        signal: controller.signal,
+      }),
+    ).rejects.toMatchObject({ name: 'AbortError' })
+
+    expect(getTransaction).toHaveBeenCalledTimes(1)
+  })
+
+  it('rejects with the custom abort reason when provided', async () => {
+    const getTransaction = vi.fn()
+    const server = { getTransaction } as unknown as rpc.Server
+    const controller = new AbortController()
+    const customReason = new Error('user navigated away')
+    controller.abort(customReason)
+
+    await expect(
+      pollTransactionStatus('poll-abort-reason', undefined, {
+        server,
+        signal: controller.signal,
+      }),
+    ).rejects.toBe(customReason)
+
+    expect(getTransaction).toHaveBeenCalledTimes(0)
+  })
+
+  it('completes normally when given an unaborted signal', async () => {
+    const server = createMockServer({
+      'poll-signal-ok': {
+        status: rpc.Api.GetTransactionStatus.SUCCESS,
+        txHash: 'poll-signal-ok',
+        ledger: 800,
+        createdAt: 1700007000,
+        envelopeXdr: mockEnvelopeXdr(),
+      },
+    })
+    const controller = new AbortController()
+
+    const result = await pollTransactionStatus('poll-signal-ok', undefined, {
+      maxAttempts: 3,
+      intervalMs: 10,
+      server,
+      signal: controller.signal,
+    })
+    expect(result.status).toBe('confirmed')
+  })
 })
