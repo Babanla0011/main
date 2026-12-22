@@ -33,7 +33,7 @@
     "./compare-receipt": "./dist/compare-receipt.js"
   },
   "dependencies": {
-    "@aztec/bb.js": "^0.87.0",
+    "@aztec/bb.js": "^5.3.0",
     "@stellar/stellar-sdk": "^17.2.1"
   },
   "devDependencies": {
