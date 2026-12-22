@@ -1,5 +1,6 @@
 import errno
 import hashlib
+import hmac
 import json
 import logging
 import os
@@ -374,6 +375,18 @@ def load_storage_config() -> StorageConfig | None:
     )
 
 
+class BlobIntegrityError(Exception):
+    """Raised when an existing blob name is presented with different bytes."""
+
+
+def _sha256_file(path: Path) -> bytes:
+    digest = hashlib.sha256()
+    with path.open("rb") as blob_file:
+        while chunk := blob_file.read(1024 * 1024):
+            digest.update(chunk)
+    return digest.digest()
+
+
 class BlobStore:
     """Write and retrieve encrypted evidence blobs under a root directory.
 
@@ -412,13 +425,28 @@ class BlobStore:
         ValueError
             When *relative_name* would escape the storage root or alias a
             protected path.
-        RuntimeError
+        BlobIntegrityError
+            When the blob already exists with different content. The existing
+            blob is left unchanged and the error names neither blob nor bytes.
+        OSError
             When an I/O error prevents the write.
         """
         destination = self._resolve_destination(relative_name)
         _assert_safe_destination(destination, self._config.protected_paths)
         destination.parent.mkdir(parents=True, exist_ok=True)
-        destination.write_bytes(data)
+        try:
+            blob_file = destination.open("xb")
+        except FileExistsError:
+            # Rewriting identical bytes is a no-op; different bytes never overwrite.
+            existing_digest = _sha256_file(destination)
+            incoming_digest = hashlib.sha256(data).digest()
+            if not hmac.compare_digest(existing_digest, incoming_digest):
+                raise BlobIntegrityError(
+                    "evidence blob already exists with different content"
+                ) from None
+        else:
+            with blob_file:
+                blob_file.write(data)
         return destination
 
     def read(self, relative_name: str) -> bytes:

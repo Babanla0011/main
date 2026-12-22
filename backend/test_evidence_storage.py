@@ -21,7 +21,7 @@ if _BACKEND_DIR not in sys.path:
 
 import evidence_storage
 from evidence_storage import assert_safe_destination
-from storage import BlobStore, StorageConfig, _collect_protected_paths, _paths_alias, load_storage_config
+from storage import BlobIntegrityError, BlobStore, StorageConfig, _collect_protected_paths, _paths_alias, load_storage_config
 from metrics import collector as metrics_collector
 
 
@@ -1279,6 +1279,49 @@ class TestBlobStore:
         result = store.write("output.bin", b"data")
         assert result.is_absolute()
         assert result == (tmp_path / "blobs" / "output.bin").resolve()
+
+    def test_write_identical_content_is_a_no_op(self, tmp_path: Path) -> None:
+        store = self._make_store(tmp_path)
+        destination = store.write("same.bin", b"same content")
+
+        assert store.write("same.bin", b"same content") == destination
+        assert destination.read_bytes() == b"same content"
+
+    def test_write_different_content_preserves_existing_blob(self, tmp_path: Path) -> None:
+        store = self._make_store(tmp_path)
+        store.write("same.bin", b"original content")
+
+        with pytest.raises(BlobIntegrityError) as error:
+            store.write("same.bin", b"replacement payload")
+
+        assert "same.bin" not in str(error.value)
+        assert "original content" not in str(error.value)
+        assert "replacement payload" not in str(error.value)
+        assert store.read("same.bin") == b"original content"
+
+    def test_write_uses_constant_time_comparison_of_sha256_digests(
+        self, tmp_path: Path
+    ) -> None:
+        store = self._make_store(tmp_path)
+        store.write("same.bin", b"original content")
+
+        with (
+            patch("storage.hmac.compare_digest", return_value=False) as compare,
+            pytest.raises(BlobIntegrityError),
+        ):
+            store.write("same.bin", b"different content")
+
+        compare.assert_called_once()
+        existing_digest, incoming_digest = compare.call_args.args
+        assert len(existing_digest) == 32
+        assert len(incoming_digest) == 32
+
+    def test_write_identical_empty_content_is_a_no_op(self, tmp_path: Path) -> None:
+        store = self._make_store(tmp_path)
+        destination = store.write("empty.bin", b"")
+
+        assert store.write("empty.bin", b"") == destination
+        assert destination.read_bytes() == b""
 
     def test_write_creates_subdirectory_as_needed(self, tmp_path: Path) -> None:
         store = self._make_store(tmp_path)

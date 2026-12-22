@@ -173,6 +173,14 @@ reports key names only.
 | WORKER_MAX_CONCURRENT_VIDEO_JOBS_PER_TENANT | integer | 2 | must be positive | Maximum concurrent expensive video jobs (`embed`, `extract`) leased per tenant | no | no |
 | WORKER_MAX_QUEUED_VIDEO_JOBS_PER_TENANT | integer | 10 | must be positive | Maximum queued (pending) expensive video jobs (`embed`, `extract`) per tenant | no | no |
 
+## Evidence Blob Writes
+
+`BlobStore.write` creates a blob only if its name is not already present.
+Rewriting a name with identical bytes is a no-op; different bytes raise
+`BlobIntegrityError` and leave the stored blob unchanged. The conflict error
+does not include the blob name or contents. Existing and incoming content are
+compared using SHA-256 digests and a constant-time digest comparison.
+
 ## Chain Indexer Backpressure
 
 The Soroban chain indexer requests 50 events per poll by default and clamps
