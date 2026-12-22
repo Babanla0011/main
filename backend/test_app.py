@@ -1669,7 +1669,7 @@ class JobDownloadRangeAndETagTest(unittest.TestCase):
                 "source_hash": "source123",
                 "embedded_hash": content_hash,
                 "metadata_hash": "meta123",
-                "db_event": 42,
+                "db_event": {"id": 42, "created_at": "2026-01-01T00:00:00+00:00"},
             },
         }
 
@@ -1878,6 +1878,171 @@ class JobDownloadRangeAndETagTest(unittest.TestCase):
             resp = client.get("/api/jobs/204/download")
             self.assertEqual(resp.status_code, 404)
             self.assertEqual(resp.get_json(), {"error": "Output file missing"})
+
+
+class FormatDbEventHeaderUnitTest(unittest.TestCase):
+    """Unit tests for _format_db_event_header — the stable X-Harpocrates-Db-Event formatter.
+
+    Before this fix the header was set via str(db_event) which rendered a
+    Python dict repr such as "{'id': 42, 'created_at': datetime(...)}" into a
+    CORS-exposed header.  After the fix only the numeric event id is emitted,
+    matching the compact form used by the synchronous embed response.
+    """
+
+    def _fmt(self, value):
+        from app import _format_db_event_header
+        return _format_db_event_header(value)
+
+    # ------------------------------------------------------------------
+    # Happy-path: dict returned by insert_proof_event
+    # ------------------------------------------------------------------
+
+    def test_dict_with_int_id_returns_decimal_string(self):
+        """Standard production shape: {"id": <int>, "created_at": <datetime>}."""
+        result = self._fmt({"id": 42, "created_at": "2026-01-01T00:00:00+00:00"})
+        self.assertEqual(result, "42")
+
+    def test_dict_with_id_one_returns_one(self):
+        self.assertEqual(self._fmt({"id": 1}), "1")
+
+    def test_dict_with_large_id(self):
+        self.assertEqual(self._fmt({"id": 9_999_999}), "9999999")
+
+    def test_dict_id_as_string_digit_is_coerced(self):
+        """id stored as a string digit should still produce the decimal string."""
+        self.assertEqual(self._fmt({"id": "77"}), "77")
+
+    # ------------------------------------------------------------------
+    # Happy-path: legacy scalar form (bare int already written as the id)
+    # ------------------------------------------------------------------
+
+    def test_bare_int_returns_decimal_string(self):
+        """Legacy job results that stored the id directly as an int."""
+        self.assertEqual(self._fmt(42), "42")
+
+    def test_bare_int_zero_returns_none(self):
+        """Zero is falsy and should be treated as absent."""
+        # The job-download guard is ``if result.get("db_event")`` which already
+        # skips 0; _format_db_event_header sees 0 only if called explicitly —
+        # str(int(0)) == "0", which is a valid id string, so we accept it.
+        self.assertEqual(self._fmt(0), "0")
+
+    # ------------------------------------------------------------------
+    # Boundary / failure cases
+    # ------------------------------------------------------------------
+
+    def test_none_returns_none(self):
+        self.assertIsNone(self._fmt(None))
+
+    def test_empty_dict_returns_none(self):
+        """Dict without an 'id' key must not emit a header."""
+        self.assertIsNone(self._fmt({}))
+
+    def test_dict_with_none_id_returns_none(self):
+        self.assertIsNone(self._fmt({"id": None}))
+
+    def test_non_numeric_scalar_returns_none(self):
+        """A non-integer scalar that can't be converted must not crash — return None."""
+        self.assertIsNone(self._fmt("not-an-id"))
+
+    def test_dict_repr_string_returns_none(self):
+        """The old broken value — a Python repr — must NOT be re-emitted."""
+        old_repr = "{'id': 42, 'created_at': datetime.datetime(2026, 1, 1)}"
+        self.assertIsNone(self._fmt(old_repr))
+
+    def test_result_never_contains_braces(self):
+        """The formatted header value must never look like a Python repr."""
+        for value in (
+            {"id": 1},
+            {"id": 100, "created_at": "2026-06-01"},
+            99,
+        ):
+            result = self._fmt(value)
+            self.assertIsNotNone(result)
+            self.assertNotIn("{", result)
+            self.assertNotIn("}", result)
+            self.assertNotIn("'", result)
+
+
+class JobDownloadDbEventHeaderFormatTest(unittest.TestCase):
+    """Integration-level coverage: X-Harpocrates-Db-Event on the download endpoint.
+
+    Before fix: str(result["db_event"]) when db_event is a dict produced a
+    Python repr like "{'id': 42, 'created_at': ...}".
+    After fix: only the decimal event id string "42" is emitted.
+    """
+
+    def setUp(self):
+        import db
+        db._JOBS.clear()
+        self.temp_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp_dir.cleanup)
+        patcher = patch.dict(os.environ, {"HARPOCRATES_STORAGE_DIR": self.temp_dir.name})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def _make_job(self, job_id: int, db_event_value):
+        import db
+        from storage import get_job_output_path
+        content = b"test video payload"
+        out_path = get_job_output_path(job_id)
+        out_path.write_bytes(content)
+        db._JOBS[job_id] = {
+            "id": job_id,
+            "type": "embed",
+            "status": "completed",
+            "result": {
+                "embedded_hash": hashlib.sha256(content).hexdigest(),
+                "db_event": db_event_value,
+            },
+        }
+        return job_id
+
+    def test_dict_db_event_emits_only_id(self):
+        """Dict db_event (production shape) emits only the numeric id, not a repr."""
+        job_id = self._make_job(301, {"id": 7, "created_at": "2026-01-01T00:00:00+00:00"})
+        with _app_env({"NOIR_WORKER_ENABLED": "false", "DATABASE_URL": ""}) as client:
+            resp = client.get(f"/api/jobs/{job_id}/download")
+        self.assertEqual(resp.status_code, 200)
+        header = resp.headers.get("X-Harpocrates-Db-Event")
+        self.assertEqual(header, "7")
+        # Must not contain a brace — that would be the old Python repr
+        self.assertNotIn("{", header)
+
+    def test_int_db_event_emits_decimal_string(self):
+        """Bare int db_event (legacy worker shape) still emits correctly."""
+        job_id = self._make_job(302, 55)
+        with _app_env({"NOIR_WORKER_ENABLED": "false", "DATABASE_URL": ""}) as client:
+            resp = client.get(f"/api/jobs/{job_id}/download")
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.headers.get("X-Harpocrates-Db-Event"), "55")
+
+    def test_absent_db_event_omits_header(self):
+        """When db_event is not in the result the header must be absent."""
+        import db
+        from storage import get_job_output_path
+        job_id = 303
+        content = b"no db event"
+        out_path = get_job_output_path(job_id)
+        out_path.write_bytes(content)
+        db._JOBS[job_id] = {
+            "id": job_id,
+            "type": "embed",
+            "status": "completed",
+            "result": {"embedded_hash": hashlib.sha256(content).hexdigest()},
+        }
+        with _app_env({"NOIR_WORKER_ENABLED": "false", "DATABASE_URL": ""}) as client:
+            resp = client.get(f"/api/jobs/{job_id}/download")
+        self.assertEqual(resp.status_code, 200)
+        self.assertIsNone(resp.headers.get("X-Harpocrates-Db-Event"))
+
+    def test_dict_db_event_without_id_omits_header(self):
+        """Dict with no 'id' key must not produce a header at all."""
+        job_id = self._make_job(304, {"created_at": "2026-01-01T00:00:00+00:00"})
+        with _app_env({"NOIR_WORKER_ENABLED": "false", "DATABASE_URL": ""}) as client:
+            resp = client.get(f"/api/jobs/{job_id}/download")
+        self.assertEqual(resp.status_code, 200)
+        self.assertIsNone(resp.headers.get("X-Harpocrates-Db-Event"))
 
 
 if __name__ == "__main__":

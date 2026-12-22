@@ -54,12 +54,24 @@ async function loadArtifact(path: string): Promise<{ circuit: CompiledCircuit; r
 }
 
 function loadHelper() {
-  helperPromise ??= loadArtifact('/noir/redacted_ancestry_helper.json')
+  if (!helperPromise) {
+    const promise = loadArtifact('/noir/redacted_ancestry_helper.json')
+    helperPromise = promise
+    void promise.catch(() => {
+      if (helperPromise === promise) helperPromise = null
+    })
+  }
   return helperPromise
 }
 
 function loadMain() {
-  mainPromise ??= loadArtifact('/noir/redacted_ancestry.json')
+  if (!mainPromise) {
+    const promise = loadArtifact('/noir/redacted_ancestry.json')
+    mainPromise = promise
+    void promise.catch(() => {
+      if (mainPromise === promise) mainPromise = null
+    })
+  }
   return mainPromise
 }
 

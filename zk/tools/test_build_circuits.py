@@ -13,6 +13,7 @@ Covers:
 
 from __future__ import annotations
 
+import io
 import json
 import subprocess
 import sys
@@ -607,3 +608,182 @@ class TestManifestPromotion:
         assert manifest_path.read_text(encoding="utf-8") == "new\n"
         assert source.read_text(encoding="utf-8") == "new\n"
         assert len(runner.manifest_calls("verify")) == 1
+
+
+# ==============================================================================
+# Stdin Prover Secrets Tests
+# ==============================================================================
+
+
+class TestStdinProverSecrets:
+    def _make_generate_runner(self, tmp_path: Path, circuit: str):
+        def fake_runner(cmd, **kwargs):
+            if cmd[0] == "nargo" and "--version" in cmd:
+                return subprocess.CompletedProcess(
+                    cmd, 0, stdout="nargo version = 1.0.0-beta.9\n", stderr=""
+                )
+            if cmd[0] == "bb" and "--version" in cmd:
+                return subprocess.CompletedProcess(cmd, 0, stdout="0.87.0\n", stderr="")
+            if cmd[:3] == ["nargo", "execute", "generated_helper"]:
+                if circuit == "silent_witness":
+                    return subprocess.CompletedProcess(
+                        cmd, 0, stdout="Field(11) Field(22)\n", stderr=""
+                    )
+                fields = " ".join(f"Field({i + 1})" for i in range(16))
+                return subprocess.CompletedProcess(cmd, 0, stdout=fields + "\n", stderr="")
+            if cmd[:2] == ["bb", "prove"]:
+                target = tmp_path / "zk" / "noir" / circuit / "target"
+                target.mkdir(parents=True, exist_ok=True)
+                (target / "proof").write_bytes(b"\xde\xad\xbe\xef")
+                (target / "public_inputs").write_bytes(b"\xca\xfe")
+                return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+        return fake_runner
+
+    def _setup_circuit_dirs(self, tmp_path: Path, circuit: str) -> None:
+        (tmp_path / "zk" / "noir" / f"{circuit}_helper").mkdir(parents=True, exist_ok=True)
+        (tmp_path / "zk" / "noir" / circuit / "target").mkdir(parents=True, exist_ok=True)
+
+    def test_silent_witness_reads_secrets_from_stdin(self, tmp_path: Path, capsys):
+        self._setup_circuit_dirs(tmp_path, "silent_witness")
+        runner = self._make_generate_runner(tmp_path, "silent_witness")
+        args = bc.create_parser().parse_args([
+            "generate",
+            "silent_witness",
+            "--video-hash",
+            "aa" * 32,
+            "--secrets-stdin",
+        ])
+        stdin = io.StringIO(json.dumps({"credential_secret": "12345", "nullifier_secret": "67890"}))
+        rc = bc.cmd_generate(args, repo_root=tmp_path, runner=runner, stdin=stdin)
+        assert rc == bc.EXIT_OK
+        out = json.loads(capsys.readouterr().out.strip())
+        assert out["videoHash"] == "aa" * 32
+        assert out["proof"] == "deadbeef"
+
+    def test_aggregator_reads_secrets_from_stdin(self, tmp_path: Path, capsys):
+        self._setup_circuit_dirs(tmp_path, "silent_witness_aggregator")
+        runner = self._make_generate_runner(tmp_path, "silent_witness_aggregator")
+        args = bc.create_parser().parse_args([
+            "generate",
+            "silent_witness_aggregator",
+            "--secrets-stdin",
+            "--video-hashes",
+            "11" * 32,
+            "22" * 32,
+        ])
+        stdin = io.StringIO(json.dumps({"credential_secret": "12345", "nullifier_secret": "67890"}))
+        rc = bc.cmd_generate(args, repo_root=tmp_path, runner=runner, stdin=stdin)
+        assert rc == bc.EXIT_OK
+        out = json.loads(capsys.readouterr().out.strip())
+        assert out["type"] == "aggregated_batch"
+        assert out["batchSize"] == 2
+        assert out["proof"] == "deadbeef"
+
+    def test_cli_secrets_rejected_without_explicit_flag(self, tmp_path: Path):
+        self._setup_circuit_dirs(tmp_path, "silent_witness")
+        runner = self._make_generate_runner(tmp_path, "silent_witness")
+        args = bc.create_parser().parse_args([
+            "generate",
+            "silent_witness",
+            "--video-hash",
+            "aa" * 32,
+            "--credential-secret",
+            "12345",
+            "--nullifier-secret",
+            "67890",
+        ])
+        with pytest.raises(bc.BuildError, match="--allow-cli-secrets") as excinfo:
+            bc.cmd_generate(args, repo_root=tmp_path, runner=runner)
+        assert excinfo.value.exit_code == bc.EXIT_USAGE
+
+    def test_cli_secrets_allowed_with_flag_emits_warning_without_leaking_secrets(
+        self, tmp_path: Path, capsys
+    ):
+        self._setup_circuit_dirs(tmp_path, "silent_witness")
+        runner = self._make_generate_runner(tmp_path, "silent_witness")
+        args = bc.create_parser().parse_args([
+            "generate",
+            "silent_witness",
+            "--video-hash",
+            "aa" * 32,
+            "--allow-cli-secrets",
+            "--credential-secret",
+            "987654321",
+            "--nullifier-secret",
+            "123456789",
+        ])
+        rc = bc.cmd_generate(args, repo_root=tmp_path, runner=runner)
+        assert rc == bc.EXIT_OK
+        captured = capsys.readouterr()
+        assert "secrets.cli_warning" in captured.err
+        assert "987654321" not in captured.err
+        assert "123456789" not in captured.err
+
+    @pytest.mark.parametrize(
+        "payload,expected_match",
+        [
+            ("", "expected JSON object"),
+            ("{not-json-secret-99999", "invalid JSON on stdin"),
+            ('["123", "456"]', "must be a JSON object"),
+            ('{"credential_secret": "123"}', "non-empty string fields"),
+            ('{"credential_secret": "", "nullifier_secret": "456"}', "non-empty string fields"),
+        ],
+    )
+    def test_stdin_secrets_failure_cases_do_not_leak_input(self, payload: str, expected_match: str):
+        with pytest.raises(bc.BuildError, match=expected_match) as excinfo:
+            bc._read_secrets_from_stdin(io.StringIO(payload))
+        assert excinfo.value.exit_code == bc.EXIT_USAGE
+        assert "99999" not in str(excinfo.value)
+
+    def test_rejects_mixing_secrets_stdin_and_cli_flags(self, tmp_path: Path):
+        self._setup_circuit_dirs(tmp_path, "silent_witness")
+        runner = self._make_generate_runner(tmp_path, "silent_witness")
+        args = bc.create_parser().parse_args([
+            "generate",
+            "silent_witness",
+            "--video-hash",
+            "aa" * 32,
+            "--secrets-stdin",
+            "--credential-secret",
+            "12345",
+        ])
+        with pytest.raises(bc.BuildError, match="cannot combine --secrets-stdin"):
+            bc.cmd_generate(args, repo_root=tmp_path, runner=runner, stdin=io.StringIO("{}"))
+
+    def test_backend_adapter_passes_secrets_via_stdin_not_argv(self, monkeypatch):
+        backend_dir = str(REPO_ROOT / "backend")
+        if backend_dir not in sys.path:
+            sys.path.insert(0, backend_dir)
+        import noir as backend_noir
+
+        captured_calls = []
+
+        def fake_run(cmd, **kwargs):
+            captured_calls.append((cmd, kwargs))
+            return subprocess.CompletedProcess(
+                cmd,
+                0,
+                stdout=json.dumps({"type": "aggregated_batch", "batchSize": 1}) + "\n",
+                stderr="",
+            )
+
+        monkeypatch.setattr(backend_noir.subprocess, "run", fake_run)
+        result = backend_noir.generate_aggregated_proof(
+            video_hashes=["aa" * 32],
+            credential_secret="111222333",
+            nullifier_secret="444555666",
+        )
+        assert result["type"] == "aggregated_batch"
+        assert len(captured_calls) == 1
+        cmd, kwargs = captured_calls[0]
+        assert "--secrets-stdin" in cmd
+        assert "--video-hashes" in cmd
+        assert "111222333" not in cmd
+        assert "444555666" not in cmd
+        stdin_payload = json.loads(kwargs["input"])
+        assert stdin_payload == {
+            "credential_secret": "111222333",
+            "nullifier_secret": "444555666",
+        }

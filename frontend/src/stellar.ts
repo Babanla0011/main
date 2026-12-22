@@ -31,6 +31,7 @@ export {
   isDelegationActive,
   getDelegation,
   CONTRACT_NETWORK_PASSPHRASE,
+  VerifierStateError,
 } from './harpocratesRegistry'
 // Re-export for use by wallet hook and guard code.
 export { WatchWalletChanges }
