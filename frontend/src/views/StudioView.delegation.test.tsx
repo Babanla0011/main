@@ -19,6 +19,7 @@ vi.mock('../stellar', () => ({
   DELEGATION_SCOPE_REGISTER_SOURCE: 1,
   DELEGATION_SCOPE_REGISTER_SEAL: 2,
   getVerifierState: vi.fn().mockResolvedValue(null),
+  getRegistrationPause: vi.fn().mockResolvedValue({ paused: false, expiresAt: null }),
   isDelegationActive: isDelegationActiveMock,
   getDelegation: getDelegationMock,
 }))

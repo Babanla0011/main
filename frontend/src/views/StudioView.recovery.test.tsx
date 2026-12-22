@@ -20,6 +20,7 @@ import type { InterruptedUploadSession } from '../interruptedUpload'
 // that directly renders StudioView needs these same mocks.
 // ---------------------------------------------------------------------------
 vi.mock('../stellar', () => ({
+  getRegistrationPause: vi.fn().mockResolvedValue({ paused: false, expiresAt: null }),
   CONTRACT_NETWORK_PASSPHRASE: 'Test SDF Network ; September 2015',
 }))
 vi.mock('../hooks/useIssuerTrust', () => ({
