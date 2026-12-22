@@ -153,9 +153,9 @@ class AppHardeningTest(unittest.TestCase):
     def test_verify_batch_success(self) -> None:
         video_hash = "1" * 64
         proof_id = "2" * 64
-        app_module.db.insert_proof_event(event_type="extract", video_hash=video_hash, proof_id=proof_id, tx_status="confirmed")
-        
-        response = self.client.post("/api/proofs/verify-batch", json={"proofs": [{"videoHash": video_hash}]})
+        events = [{"event_type": "extract", "video_hash": video_hash, "proof_id": proof_id, "tx_status": "confirmed"}]
+        with patch("app.find_proof_events_by_video", return_value=(events, None)):
+            response = self.client.post("/api/proofs/verify-batch", json={"proofs": [{"videoHash": video_hash}]})
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.json["results"][0]["status"], "verified")
 
