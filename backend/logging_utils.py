@@ -97,7 +97,8 @@ def sanitize_exception(exc: BaseException) -> dict[str, Any]:
 def log_structured(logger: logging.Logger, level: int, event: dict[str, Any]) -> None:
     logger.log(
         level,
-        json.dumps(redact_sensitive(event), separators=(",", ":"), sort_keys=True),
+        # default=str keeps non-JSON values such as datetimes from crashing the caller.
+        json.dumps(redact_sensitive(event), separators=(",", ":"), sort_keys=True, default=str),
     )
 
 

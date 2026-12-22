@@ -29,6 +29,8 @@ class AppConfig:
         for field in secret_fields:
             if field in raw:
                 raw[field] = raw[field] is not None
+        # Scoped keys carry owner addresses and credential digests; only the count is logged.
+        raw["register_scoped_keys"] = len(self.register_scoped_keys)
         return raw
     cors_origins: list[str]
     max_content_length: int
