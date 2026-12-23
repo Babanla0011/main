@@ -440,6 +440,83 @@ class TestContextPrivacy:
         assert ctx.session_id_tag is None
         assert ctx.method == "GET"
 
+    def test_fallback_request_id_uses_csprng_and_ignores_environ(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import re
+
+        engine = _FakeEngine()
+        mw = _RecordingMiddleware(app=None, engine=engine)
+        calls: List[int] = []
+
+        def fake_token_hex(nbytes: int) -> str:
+            calls.append(nbytes)
+            return "0123456789abcdef"
+
+        monkeypatch.setattr("analytics.middleware.secrets.token_hex", fake_token_hex)
+
+        ctx1 = mw.build_context_from_environ(
+            {
+                "PATH_INFO": "/api/ping",
+                "HTTP_COOKIE": "session=secret-cookie-alpha",
+                "HTTP_AUTHORIZATION": "Bearer secret-token-alpha",
+            }
+        )
+        ctx2 = mw.build_context_from_environ(
+            {
+                "PATH_INFO": "/api/other",
+                "HTTP_COOKIE": "session=secret-cookie-beta",
+                "HTTP_AUTHORIZATION": "Bearer secret-token-beta",
+            }
+        )
+
+        expected_tag = mw._versioned_tag("req-v1:0123456789abcdef")
+        assert calls == [8, 8]
+        assert ctx1.request_id_tag == expected_tag
+        assert ctx2.request_id_tag == expected_tag
+        assert re.fullmatch(r"v1:[0-9a-f]{16}", ctx1.request_id_tag)
+
+    def test_fallback_request_id_differs_across_calls_with_frozen_time(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        engine = _FakeEngine()
+        mw = _RecordingMiddleware(app=None, engine=engine)
+        monkeypatch.setattr("analytics.middleware.time.time_ns", lambda: 1700000000000000000)
+
+        environ = {"PATH_INFO": "/api/ping", "HTTP_COOKIE": "session=same"}
+        ctx1 = mw.build_context_from_environ(environ)
+        ctx2 = mw.build_context_from_environ(environ)
+
+        assert ctx1.request_id_tag != ctx2.request_id_tag
+
+    def test_explicit_request_id_bypasses_csprng(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        engine = _FakeEngine()
+        mw = _RecordingMiddleware(app=None, engine=engine)
+
+        def fail_if_called(nbytes: int) -> str:
+            raise AssertionError("secrets.token_hex should not be called when X-Request-ID is present")
+
+        monkeypatch.setattr("analytics.middleware.secrets.token_hex", fail_if_called)
+
+        ctx = mw.build_context_from_environ(
+            {"PATH_INFO": "/api/ping", "HTTP_X_REQUEST_ID": "req-explicit-123"}
+        )
+        assert ctx.request_id_tag == mw._versioned_tag("req-explicit-123")
+
+    def test_empty_request_id_falls_back_to_csprng(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        engine = _FakeEngine()
+        mw = _RecordingMiddleware(app=None, engine=engine)
+        monkeypatch.setattr("analytics.middleware.secrets.token_hex", lambda nbytes: "fedcba9876543210")
+
+        ctx = mw.build_context_from_environ(
+            {"PATH_INFO": "/api/ping", "HTTP_X_REQUEST_ID": ""}
+        )
+        assert ctx.request_id_tag == mw._versioned_tag("req-v1:fedcba9876543210")
+
 
 # ---------------------------------------------------------------------------
 # Monotonic duration measurement & HTTP vs RPC progress separation

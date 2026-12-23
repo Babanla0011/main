@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import secrets
 import time
 from typing import Any, Callable, Iterable, Optional, Set
 
@@ -73,10 +74,16 @@ class AnalyticsMiddleware:
         return "v1:" + digest[:16]
 
     def build_context_from_environ(self, environ: dict) -> RequestContext:
+        """Build a privacy-safe ``RequestContext`` from a WSGI ``environ``.
+
+        When ``HTTP_X_REQUEST_ID`` is missing or empty, a fallback identifier
+        is generated with ``secrets.token_hex(8)`` (``req-v1:<16 hex>``) rather
+        than hashing ``environ``, so cookies and authorization headers never
+        enter the request-id material.
+        """
         rid = environ.get("HTTP_X_REQUEST_ID")
         if not rid:
-            random_hex = hashlib.sha256((str(time.time_ns()) + str(environ)).encode("utf-8")).hexdigest()[:16]
-            rid = "req-v1:" + random_hex
+            rid = "req-v1:" + secrets.token_hex(8)
         request_id_tag = self._versioned_tag(rid)
 
         raw_account = environ.get("HTTP_X_USER_TAG")
