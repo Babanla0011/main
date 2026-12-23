@@ -9,6 +9,7 @@ import { render, screen, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 
 vi.mock('../stellar', () => ({
+  getRegistrationPause: vi.fn().mockResolvedValue({ paused: false, expiresAt: null }),
   CONTRACT_NETWORK_PASSPHRASE: 'Test SDF Network ; September 2015',
   getVerifierState: vi.fn().mockResolvedValue(null),
   expireProof: vi.fn(),
@@ -32,6 +33,7 @@ import type { ProofPackage } from '../types'
 
 vi.mock('../harpocratesRegistry', () => ({}))
 vi.mock('../stellar', () => ({
+  getRegistrationPause: vi.fn().mockResolvedValue({ paused: false, expiresAt: null }),
   CONTRACT_NETWORK_PASSPHRASE: 'Test SDF Future Network ; October 2022',
   getVerifierState: vi.fn().mockResolvedValue({ currentSetHash: 'a'.repeat(64), count: 1, verifiers: [] }),
 }))

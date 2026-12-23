@@ -16,6 +16,7 @@ import type { ProvenanceRecord } from '../provenance/provenanceModel'
 import { buildProofPreparationPreview } from '../proofPreparationPreview'
 
 vi.mock('../stellar', () => ({
+  getRegistrationPause: vi.fn().mockResolvedValue({ paused: false, expiresAt: null }),
   CONTRACT_NETWORK_PASSPHRASE: 'Test SDF Network ; September 2015',
 }))
 
